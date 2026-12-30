@@ -48,6 +48,10 @@ function validatePayInput(body) {
 // waiting FOR UPDATE returns the latest row, including its current deadline.
 // Never expand this lock set to the other seats of a previous, expired hold.
 async function createHoldInTx(client, userId, seatIds) {
+  // Serialize different keys and different sessions for the same customer,
+  // even when the requested seat sets do not overlap. NO KEY UPDATE is
+  // compatible with the FK checks performed by payment and replay inserts.
+  await client.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId]);
   const { rows: seats } = await client.query(`
     SELECT id, price, status, hold_expires_at
     FROM seats WHERE id = ANY($1::text[])
@@ -72,6 +76,14 @@ async function createHoldInTx(client, userId, seatIds) {
       `Unavailable seat(s): ${unavailableSeatIds.join(', ')}`,
       { unavailableSeatIds }
     );
+  }
+
+  const active = await client.query(`
+    SELECT 1 FROM holds WHERE user_id = $1 AND status = 'ACTIVE' AND expires_at > $2
+    LIMIT 1
+  `, [userId, now]);
+  if (active.rowCount) {
+    return errorResult(409, 'ACTIVE_HOLD_EXISTS', 'Pay for or release your current hold first.');
   }
 
   const holdId = `hold_${crypto.randomUUID()}`;

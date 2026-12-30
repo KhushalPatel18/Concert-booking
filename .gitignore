@@ -5,9 +5,6 @@ dist/
 !.env.example
 docs/concurrency-test-output.txt
 data/
-*.db
-*.db-wal
-*.db-shm
 .DS_Store
 logs/
 *.log

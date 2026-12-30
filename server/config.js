@@ -57,6 +57,10 @@ function databaseConfig(connectionString) {
 
 module.exports = {
   PORT: intEnv('PORT', 3000),
+  PRODUCTION: process.env.NODE_ENV === 'production',
+  TRUST_PROXY_HOPS: Math.max(0, intEnv('TRUST_PROXY_HOPS', 0)),
+  SESSION_TTL_SECONDS: Math.max(1, intEnv('SESSION_TTL_SECONDS', 604800)),
+  AUTH_RATE_LIMIT_MAX: Math.max(1, intEnv('AUTH_RATE_LIMIT_MAX', 12)),
   databaseConfig,
   migrationUrl,
   HOLD_TTL_SECONDS: intEnv('HOLD_TTL_SECONDS', 300),

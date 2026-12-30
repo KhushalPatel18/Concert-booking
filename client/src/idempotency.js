@@ -68,15 +68,6 @@ export function discardIdempotencyKey(userId, action, payload) {
   pendingKeys.delete(storeKey);
 }
 
-export function clearPendingKeysForUser(userId) {
-  const prefix = `${userId}:`;
-  for (const k of pendingKeys.keys()) {
-    if (k.startsWith(prefix)) {
-      pendingKeys.delete(k);
-    }
-  }
-}
-
 export function clearAllPendingKeys() {
   pendingKeys.clear();
 }

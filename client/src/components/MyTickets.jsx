@@ -45,6 +45,8 @@ function QrPattern({ seedText }) {
 }
 
 function downloadTicketHtml(booking, activeUser) {
+  const name = document.createElement('span');
+  name.textContent = activeUser;
   const dateStr = new Date(booking.createdAt).toLocaleString();
   const html = `<!doctype html>
 <html lang="en">
@@ -62,7 +64,7 @@ function downloadTicketHtml(booking, activeUser) {
 <body>
   <div class="ticket">
     <h1>Concert Live — 500-Seat Arena</h1>
-    <div class="row"><strong>User</strong><span>${activeUser}</span></div>
+    <div class="row"><strong>Name</strong><span>${name.innerHTML}</span></div>
     <div class="row"><strong>Seats</strong><span>${booking.seatIds.join(', ')}</span></div>
     <div class="row"><strong>Total Paid</strong><span>${formatPaise(booking.totalPaise)}</span></div>
     <div class="row"><strong>Payment Ref</strong><span class="mono">${booking.paymentReference}</span></div>

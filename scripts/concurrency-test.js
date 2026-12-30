@@ -16,7 +16,7 @@ const REPORT_PATH = path.join(ROOT_DIR, 'docs', 'concurrency-test-output.txt');
 
 // Leave headroom for the 200-way race and the 500-reader burst on slower hosts.
 const HOLD_TTL_SECONDS = 8;
-const USERS = ['user1', 'user2', 'user3', 'user4', 'user5'];
+const SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
 // Seeded PRNG (mulberry32) so overlapping multi-seat hold tests are reproducible.
 function createRng(seed) {
@@ -98,75 +98,8 @@ function stopChild(child) {
   });
 }
 
-function createClient(baseUrl) {
-  async function api(method, apiPath, { user, key, body } = {}) {
-    const headers = {};
-    if (user !== undefined && user !== null) {
-      headers['X-User-Id'] = user;
-    }
-    if (key !== undefined && key !== null) {
-      headers['Idempotency-Key'] = key;
-    }
-    let payload;
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      payload = JSON.stringify(body);
-    }
-
-    const res = await fetch(`${baseUrl}${apiPath}`, {
-      method,
-      headers,
-      body: payload,
-    });
-
-    const text = await res.text();
-    let parsed = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {
-      parsed = text;
-    }
-
-    return {
-      status: res.status,
-      body: parsed,
-      headers: res.headers,
-    };
-  }
-
-  function hold(user, seatIds, key = crypto.randomUUID()) {
-    return api('POST', '/api/holds', {
-      user,
-      key,
-      body: { seatIds },
-    });
-  }
-
-  function pay(user, holdId, key = crypto.randomUUID(), body = {}) {
-    return api('POST', `/api/holds/${holdId}/pay`, {
-      user,
-      key,
-      body,
-    });
-  }
-
-  function cancel(user, holdId, key = crypto.randomUUID()) {
-    return api('DELETE', `/api/holds/${holdId}`, {
-      user,
-      key,
-    });
-  }
-
-  function getSeats(user) {
-    return api('GET', '/api/seats', { user });
-  }
-
-  function getStats() {
-    return api('GET', '/api/stats');
-  }
-
-  return { baseUrl, api, hold, pay, cancel, getSeats, getStats };
-}
+const { createClient, prepareCustomers } = require('./test-client');
+const { accountTests } = require('./auth-tests');
 
 function createTestRunner() {
   const lines = [];
@@ -235,10 +168,9 @@ async function testSingleSeatContention(client, allSeats, check) {
   check(statsBefore.status === 200, 'stats before Test 1 returned 200', 200, statsBefore.status);
   const activeBefore = statsBefore.body.holds.active;
 
-  // Only 5 user ids exist (user1..user5), so 200 concurrent requests are distributed
-  // round-robin over user1..user5, each with its own unique Idempotency-Key.
+  // Independent logged-in customers, each request with a unique key.
   const requests = Array.from({ length: 200 }, (_, i) => ({
-    user: USERS[i % USERS.length],
+    user: client.users[i % client.users.length],
     key: crypto.randomUUID(),
   }));
 
@@ -266,7 +198,7 @@ async function testSingleSeatContention(client, allSeats, check) {
 
   if (winners.length === 1) {
     const winnerUser = winners[0].user;
-    for (const u of USERS) {
+    for (const u of client.users) {
       const seatsRes = await client.getSeats(u);
       check(seatsRes.status === 200, `GET /api/seats for ${u} returned 200`, 200, seatsRes.status);
       const seat = seatsRes.body.seats.find((s) => s.id === targetSeat);
@@ -310,7 +242,7 @@ async function testOverlappingMultiSeatHolds(client, allSeats, rng, check) {
       [copy[j], copy[k]] = [copy[k], copy[j]];
     }
     return {
-      user: USERS[i % USERS.length],
+      user: client.users[i % client.users.length],
       seatIds: copy.slice(0, count),
       key: crypto.randomUUID(),
     };
@@ -403,8 +335,8 @@ async function testExpiryAndSweeper(client, allSeats, state, check, pool) {
   const seat300 = allSeats[299].id; // 300th seat (F50)
   const seat301 = allSeats[300].id; // 301st seat (G1)
 
-  const hold1 = await client.hold('user1', [seat300]);
-  check(hold1.status === 201, `user1 hold on ${seat300} returns 201`, 201, hold1.status);
+  const hold1 = await client.hold(client.users[0], [seat300]);
+  check(hold1.status === 201, `first customer hold on ${seat300} returns 201`, 201, hold1.status);
 
   // Force the sweeper to skip this hold, even if the test overlaps a tick.
   const blocker = await pool.connect();
@@ -418,7 +350,7 @@ async function testExpiryAndSweeper(client, allSeats, state, check, pool) {
     const seatsAfterExpiry = await client.getSeats();
     const s300 = seatsAfterExpiry.body.seats.find((s) => s.id === seat300);
     check(s300?.status === 'AVAILABLE', 'expired seat available before sweep', 'AVAILABLE', s300?.status);
-    hold2 = await client.hold('user2', [seat300]);
+    hold2 = await client.hold(client.users[1], [seat300]);
     check(hold2.status === 201, 'can re-hold before sweep', 201, hold2.status);
     check((await client.getStats()).body.ok, 'stale hold membership is historical');
   } finally {
@@ -426,8 +358,8 @@ async function testExpiryAndSweeper(client, allSeats, state, check, pool) {
     blocker.release();
   }
 
-  // user1 paying the original expired hold returns 410 HOLD_EXPIRED.
-  const expiredPay = await client.pay('user1', hold1.body.holdId);
+  // first customer paying the original expired hold returns 410 HOLD_EXPIRED.
+  const expiredPay = await client.pay(client.users[0], hold1.body.holdId);
   check(expiredPay.status === 410, 'paying expired hold returns 410', 410, expiredPay.status);
   check(
     expiredPay.body?.error?.code === 'HOLD_EXPIRED',
@@ -436,19 +368,19 @@ async function testExpiryAndSweeper(client, allSeats, state, check, pool) {
     expiredPay.body?.error?.code
   );
 
-  // user2 pays their hold -> 200; seat 300 ends up SOLD to user2 only.
-  const user2Pay = await client.pay('user2', hold2.body.holdId);
-  check(user2Pay.status === 200, 'user2 pay returns 200', 200, user2Pay.status);
-  if (user2Pay.status === 200) {
-    state.soldSeatsCount += user2Pay.body.seatIds.length;
+  // second customer pays their hold -> 200; seat 300 ends up SOLD to second customer only.
+  const secondPay = await client.pay(client.users[1], hold2.body.holdId);
+  check(secondPay.status === 200, 'second customer pay returns 200', 200, secondPay.status);
+  if (secondPay.status === 200) {
+    state.soldSeatsCount += secondPay.body.seatIds.length;
   }
 
   // Sweeper path: hold seat 301, wait for expiry + 6s so the 5s sweeper runs.
   const statsBeforeSweep = await client.getStats();
   const expiredBefore = statsBeforeSweep.body.holds.expired;
 
-  const hold3 = await client.hold('user1', [seat301]);
-  check(hold3.status === 201, `user1 hold on ${seat301} returns 201`, 201, hold3.status);
+  const hold3 = await client.hold(client.users[0], [seat301]);
+  check(hold3.status === 201, `first customer hold on ${seat301} returns 201`, 201, hold3.status);
 
   const sweepWaitMs = Math.max(0, hold3.body.expiresAt - hold3.body.serverTime + 6000);
   await sleep(sweepWaitMs);
@@ -495,7 +427,7 @@ async function testParallelIdempotency(client, allSeats, state, check) {
   const holdKey = crypto.randomUUID();
 
   const holdResponses = await Promise.all(
-    Array.from({ length: 20 }, () => client.hold('user1', [seat400, seat401], holdKey))
+    Array.from({ length: 20 }, () => client.hold(client.users[0], [seat400, seat401], holdKey))
   );
 
   const holdIds = new Set();
@@ -532,7 +464,7 @@ async function testParallelIdempotency(client, allSeats, state, check) {
   const payKey = crypto.randomUUID();
 
   const payResponses = await Promise.all(
-    Array.from({ length: 20 }, () => client.pay('user1', targetHoldId, payKey))
+    Array.from({ length: 20 }, () => client.pay(client.users[0], targetHoldId, payKey))
   );
 
   const payBodies = new Set();
@@ -559,7 +491,7 @@ async function testParallelIdempotency(client, allSeats, state, check) {
   state.soldSeatsCount += 2;
 
   // Part C: Reuse same hold key with a different body ([seat402]) -> 422 IDEMPOTENCY_KEY_REUSED.
-  const misuseRes = await client.hold('user1', [seat402], holdKey);
+  const misuseRes = await client.hold(client.users[0], [seat402], holdKey);
   check(misuseRes.status === 422, 'reused key with different body returns 422', 422, misuseRes.status);
   check(
     misuseRes.body?.error?.code === 'IDEMPOTENCY_KEY_REUSED',
@@ -577,23 +509,23 @@ async function testParallelIdempotency(client, allSeats, state, check) {
     s402?.status
   );
 
-  const reordered = await client.hold('user1', [seat401, seat400], holdKey);
+  const reordered = await client.hold(client.users[0], [seat401, seat400], holdKey);
   assert.deepEqual(reordered.body, holdResponses[0].body);
   assert.equal(reordered.headers.get('idempotent-replay'), 'true');
 
   // Two different payloads race to claim a previously unused key.
   const sharedKey = crypto.randomUUID();
   const competing = await Promise.all([
-    client.hold('user4', ['D1'], sharedKey),
-    client.hold('user4', ['D2'], sharedKey),
+    client.hold(client.users[3], ['D1'], sharedKey),
+    client.hold(client.users[3], ['D2'], sharedKey),
   ]);
   assert.deepEqual(competing.map((res) => res.status).sort(), [201, 422]);
   const winner = competing.find((res) => res.status === 201);
-  const contenderSeats = (await client.getSeats('user4')).body.seats.filter(
+  const contenderSeats = (await client.getSeats(client.users[3])).body.seats.filter(
     (seat) => ['D1', 'D2'].includes(seat.id) && seat.status === 'HELD'
   );
   assert.deepEqual(contenderSeats.map((seat) => seat.id), winner.body.seatIds);
-  assert.equal((await client.cancel('user4', winner.body.holdId)).status, 200);
+  assert.equal((await client.cancel(client.users[3], winner.body.holdId)).status, 200);
 
   return '20x hold + 20x pay = 1 payment, 422 on reuse';
 }
@@ -608,16 +540,16 @@ async function testDoublePayAndOwnership(client, allSeats, state, check) {
   const seat502 = allSeats[499].id; // J50
 
   // Sequential double pay.
-  const holdA = await client.hold('user1', [seat500]);
+  const holdA = await client.hold(client.users[0], [seat500]);
   check(holdA.status === 201, `hold on ${seat500} returns 201`, 201, holdA.status);
 
-  const payA1 = await client.pay('user1', holdA.body.holdId);
+  const payA1 = await client.pay(client.users[0], holdA.body.holdId);
   check(payA1.status === 200, `first pay on ${seat500} returns 200`, 200, payA1.status);
   if (payA1.status === 200) {
     state.soldSeatsCount += payA1.body.seatIds.length;
   }
 
-  const payA2 = await client.pay('user1', holdA.body.holdId);
+  const payA2 = await client.pay(client.users[0], holdA.body.holdId);
   check(payA2.status === 409, 'sequential second pay returns 409', 409, payA2.status);
   check(
     payA2.body?.error?.code === 'HOLD_ALREADY_PAID',
@@ -627,12 +559,12 @@ async function testDoublePayAndOwnership(client, allSeats, state, check) {
   );
 
   // 10 parallel pay requests on one hold, each with a DIFFERENT Idempotency-Key.
-  const holdB = await client.hold('user1', [seat501]);
+  const holdB = await client.hold(client.users[0], [seat501]);
   check(holdB.status === 201, `hold on ${seat501} returns 201`, 201, holdB.status);
 
   const bookingsBeforeB = (await client.getStats()).body.bookings.count;
   const parallelPays = await Promise.all(
-    Array.from({ length: 10 }, () => client.pay('user1', holdB.body.holdId, crypto.randomUUID()))
+    Array.from({ length: 10 }, () => client.pay(client.users[0], holdB.body.holdId, crypto.randomUUID()))
   );
 
   let okCount = 0;
@@ -665,10 +597,10 @@ async function testDoublePayAndOwnership(client, allSeats, state, check) {
   );
 
   // Non-owner pay attempt -> 403 NOT_HOLD_OWNER and hold stays ACTIVE.
-  const holdC = await client.hold('user1', [seat502]);
+  const holdC = await client.hold(client.users[0], [seat502]);
   check(holdC.status === 201, `hold on ${seat502} returns 201`, 201, holdC.status);
 
-  const nonOwnerPay = await client.pay('user2', holdC.body.holdId);
+  const nonOwnerPay = await client.pay(client.users[1], holdC.body.holdId);
   check(nonOwnerPay.status === 403, 'non-owner pay returns 403', 403, nonOwnerPay.status);
   check(
     nonOwnerPay.body?.error?.code === 'NOT_HOLD_OWNER',
@@ -677,17 +609,17 @@ async function testDoublePayAndOwnership(client, allSeats, state, check) {
     nonOwnerPay.body?.error?.code
   );
 
-  const user1Seats = await client.getSeats('user1');
-  const s502 = user1Seats.body.seats.find((s) => s.id === seat502);
+  const ownerSeats = await client.getSeats(client.users[0]);
+  const s502 = ownerSeats.body.seats.find((s) => s.id === seat502);
   check(
     s502 && s502.status === 'HELD' && s502.mine === true,
-    `seat ${seat502} remains HELD for user1 after non-owner pay attempt`,
+    `seat ${seat502} remains HELD for first customer after non-owner pay attempt`,
     { status: 'HELD', mine: true },
     { status: s502?.status, mine: s502?.mine }
   );
 
   // Cancel holdC so no stray active hold remains before final check (optional; both are valid).
-  const cancelC = await client.cancel('user1', holdC.body.holdId);
+  const cancelC = await client.cancel(client.users[0], holdC.body.holdId);
   check(cancelC.status === 200, `cleanup cancel of ${seat502} hold returns 200`, 200, cancelC.status);
 
   return '1 winner, 9 HOLD_ALREADY_PAID, 403 NOT_HOLD_OWNER';
@@ -744,16 +676,16 @@ async function testFinalIntegrity(client, pool, state, check) {
 async function testSeatMapCacheAndETag(client, allSeats, check) {
   const targetSeat = allSeats[450].id; // J1
 
-  const holdRes = await client.hold('user1', [targetSeat]);
+  const holdRes = await client.hold(client.users[0], [targetSeat]);
   check(holdRes.status === 201, `hold on ${targetSeat} returns 201`, 201, holdRes.status);
 
-  const firstGet = await client.getSeats('user2');
+  const firstGet = await client.getSeats(client.users[1]);
   check(firstGet.status === 200, 'initial GET /api/seats returns 200', 200, firstGet.status);
   const etag = firstGet.headers.get('etag');
   check(Boolean(etag), 'GET /api/seats returns an ETag header', true, Boolean(etag));
 
   const conditionalGet = await client.api('GET', '/api/seats', {
-    user: 'user2',
+    user: client.users[1],
     body: undefined,
   });
   check(conditionalGet.status === 200, 'unconditional GET returns 200', 200, conditionalGet.status);
@@ -761,13 +693,13 @@ async function testSeatMapCacheAndETag(client, allSeats, check) {
   // Explicit If-None-Match check -> 304 Not Modified.
   const baseUrl = client.baseUrl;
   const notModifiedRes = await fetch(`${baseUrl}/api/seats`, {
-    headers: { 'X-User-Id': 'user2', 'If-None-Match': etag },
+    headers: { Cookie: client.users[1].cookie, 'If-None-Match': etag },
   });
   check(notModifiedRes.status === 304, 'If-None-Match returns 304', 304, notModifiedRes.status);
 
   // 500 parallel GET /api/seats requests must all see identical ETag and HELD status for J1.
   const parallelGets = await Promise.all(
-    Array.from({ length: 500 }, () => client.getSeats('user2'))
+    Array.from({ length: 500 }, () => client.getSeats(client.users[1]))
   );
 
   const etags = new Set();
@@ -792,7 +724,7 @@ async function testSeatMapCacheAndETag(client, allSeats, check) {
   await sleep(waitMs);
 
   const afterExpiryRes = await fetch(`${baseUrl}/api/seats`, {
-    headers: { 'X-User-Id': 'user2', 'If-None-Match': etag },
+    headers: { Cookie: client.users[1].cookie, 'If-None-Match': etag },
   });
   check(
     afterExpiryRes.status === 200,
@@ -848,6 +780,9 @@ async function main() {
         ...process.env,
         PORT: String(port),
         NODE_ENV: 'test',
+        SESSION_SECRET,
+        ENABLE_TEST_RESET: 'true',
+        AUTH_RATE_LIMIT_MAX: '5000',
         SWEEP_INTERVAL_SECONDS: '5',
         HOLD_TTL_SECONDS: String(HOLD_TTL_SECONDS),
         // Raise rate limits for the stress suite (200 parallel writes + 500 parallel reads).
@@ -882,6 +817,7 @@ async function main() {
   try {
     await startServer();
     const client = createClient(baseUrl);
+    await prepareCustomers(client);
     const initialSeatsRes = await client.getSeats();
     if (initialSeatsRes.status !== 200 || initialSeatsRes.body.seats.length !== 500) {
       throw new Error(`Expected 500 seeded seats, got status=${initialSeatsRes.status}`);
@@ -896,7 +832,7 @@ async function main() {
     const state = { soldSeatsCount: 0 };
     const results = [];
 
-    const totalTests = 11;
+    const totalTests = 11 + accountTests.length;
     results.push(
       await runner.runTest(1, totalTests, '200 concurrent holds on one seat', (check) =>
         testSingleSeatContention(client, allSeats, check)
@@ -953,6 +889,12 @@ async function main() {
         testEventsAndReset(client, pool)
       )
     );
+
+    for (const [label, test] of accountTests) {
+      results.push(await runner.runTest(results.length + 1, totalTests, label, () =>
+        test(client, pool, restart)
+      ));
+    }
 
     const passCount = results.filter(Boolean).length;
     runner.log('');

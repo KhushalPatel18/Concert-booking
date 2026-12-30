@@ -116,43 +116,6 @@ body {
   background: #facc15;
 }
 
-/* User Picker */
-.user-picker {
-  display: inline-flex;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.user-picker__btn {
-  background: var(--surface-elevated);
-  color: var(--text-muted);
-  border: none;
-  border-right: 1px solid var(--border);
-  padding: 6px 11px;
-  font-size: 0.85rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.user-picker__btn:last-child {
-  border-right: none;
-}
-
-.user-picker__btn:hover:not(:disabled) {
-  color: var(--text);
-}
-
-.user-picker__btn--active {
-  background: #2563eb;
-  color: #ffffff;
-}
-
-.user-picker__btn:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
-}
-
 /* Toast banner */
 .toast {
   display: flex;

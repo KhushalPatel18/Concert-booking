@@ -3,7 +3,7 @@ const crypto = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 
 async function testPaymentHistory(client, restart, ttlSeconds) {
-  const user = 'user5';
+  const user = client.users[4];
   const before = (await client.getStats()).body.bookings.revenuePaise;
   const seatIds = ['A1', 'C1', 'F1'];
   const hold = await client.hold(user, seatIds);
@@ -53,14 +53,14 @@ async function testPaymentHistory(client, restart, ttlSeconds) {
 }
 
 async function testLockWaitExpiry(client, pool) {
-  const hold = await client.hold('user3', ['A3']);
+  const hold = await client.hold(client.users[2], ['A3']);
   assert.equal(hold.status, 201);
   const blocker = await pool.connect();
   let pending;
   try {
     await blocker.query('BEGIN');
     await blocker.query("SELECT id FROM seats WHERE id = 'A3' FOR UPDATE");
-    pending = client.pay('user3', hold.body.holdId);
+    pending = client.pay(client.users[2], hold.body.holdId);
     // Ensure the HTTP transaction actually reached the seat lock before expiry.
     let waiting = false;
     for (let i = 0; i < 40 && !waiting; i++) {
@@ -86,7 +86,7 @@ async function testLockWaitExpiry(client, pool) {
 
 async function testPaymentRelease(client) {
   const ids = ['B2', 'B1'];
-  const user = 'user4';
+  const user = client.users[3];
   const hold = await client.hold(user, ids);
   assert.equal(hold.status, 201);
   const { holdId } = hold.body;
@@ -101,7 +101,7 @@ async function testPaymentRelease(client) {
 }
 
 async function testEventsAndReset(client, pool) {
-  const reset = () => client.api('POST', '/api/reset');
+  const reset = () => client.api('POST', '/api/reset', { user: client.admin });
   assert.equal((await reset()).status, 200);
   const suggestion = await client.api('GET', '/api/seats/suggest?count=4');
   assert.deepEqual(suggestion.body, {
@@ -125,7 +125,7 @@ async function testEventsAndReset(client, pool) {
 
   try {
     const initialVersion = Number((await event()).match(/version=(\d+)/)[1]);
-    const reserve = () => client.hold('user1', suggestion.body.seatIds, 'force-rollback');
+    const reserve = () => client.hold(client.users[0], suggestion.body.seatIds, 'force-rollback');
     // Reject the final write, after the hold and seat updates. A failed
     // transaction must leave no hold, cached change, event or replay record.
     await pool.query(`
@@ -143,7 +143,7 @@ async function testEventsAndReset(client, pool) {
       type: 'seats-changed', version: initialVersion + 1,
     });
     assert.equal((await reserve()).headers.get('idempotent-replay'), 'true');
-    const metrics = (await client.api('GET', '/api/metrics')).body;
+    const metrics = (await client.api('GET', '/api/metrics', { user: client.admin })).body;
     assert.equal(metrics.sseClients, 1);
     assert.equal(metrics.oversell, 0);
     assert.equal(metrics.integrityOk, true);

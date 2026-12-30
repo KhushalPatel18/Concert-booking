@@ -8,7 +8,7 @@ const FALLBACK_POLL_INTERVAL_MS = 10_000;
  * the tab is visible. Tracks server clock offset (serverTime - Date.now()), ignores
  * out-of-order responses, and cleans up EventSource connections on hide/unmount.
  */
-export function useSeats(userId) {
+export function useSeats() {
   const [seats, setSeats] = useState([]);
   const [clockOffset, setClockOffset] = useState(0);
   const [sseConnected, setSseConnected] = useState(false);
@@ -18,9 +18,6 @@ export function useSeats(userId) {
   const requestSeqRef = useRef(0);
   const inFlightRef = useRef(false);
   const abortRef = useRef(null);
-  const userIdRef = useRef(userId);
-  userIdRef.current = userId;
-
   const pollOnce = useCallback(async ({ force = false } = {}) => {
     if (inFlightRef.current) {
       if (!force) {
@@ -33,11 +30,10 @@ export function useSeats(userId) {
     abortRef.current = controller;
     inFlightRef.current = true;
     const seq = ++requestSeqRef.current;
-    const targetUser = userIdRef.current;
 
     try {
-      const data = await fetchSeats(targetUser, controller.signal);
-      if (seq !== requestSeqRef.current || targetUser !== userIdRef.current) {
+      const data = await fetchSeats(controller.signal);
+      if (seq !== requestSeqRef.current) {
         return;
       }
 
@@ -141,7 +137,7 @@ export function useSeats(userId) {
       abortRef.current?.abort();
       inFlightRef.current = false;
     };
-  }, [userId, pollOnce]);
+  }, [pollOnce]);
 
   const refetchNow = useCallback(() => pollOnce({ force: true }), [pollOnce]);
 

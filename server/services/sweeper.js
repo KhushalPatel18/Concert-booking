@@ -9,6 +9,7 @@ let running = false;
 
 async function sweepOnce() {
   const released = await db.transaction(async (client) => {
+    await client.query('DELETE FROM sessions WHERE expires_at <= statement_timestamp()');
     const now = await db.nowMs(client);
     const { rows } = await client.query(`
       SELECT id FROM holds WHERE status = 'ACTIVE' AND expires_at <= $1

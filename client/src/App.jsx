@@ -5,41 +5,23 @@ import {
   holdSeats,
   payHold,
   releaseHold,
-  resetAllSeatsApi,
   suggestBestSeats,
 } from './api.js';
-import { clearAllPendingKeys, clearPendingKeysForUser } from './idempotency.js';
 import { useSeats } from './hooks/useSeats.js';
-import UserPicker from './components/UserPicker.jsx';
 import SeatGrid from './components/SeatGrid.jsx';
 import BookingPanel from './components/BookingPanel.jsx';
 import MyTickets from './components/MyTickets.jsx';
+import AccountMenu from './components/AccountMenu.jsx';
 import LiveStats from './components/LiveStats.jsx';
 import Toast from './components/Toast.jsx';
 
 // Must match MAX_SEATS_PER_HOLD on the server (server/config.js).
 const MAX_SEATS_PER_HOLD = 6;
-const VALID_USERS = new Set(['user1', 'user2', 'user3', 'user4', 'user5']);
-const SESSION_USER_KEY = 'concert_seat_booking_user';
-
-function getInitialUser() {
-  const urlUser = new URLSearchParams(window.location.search).get('user');
-  if (urlUser && VALID_USERS.has(urlUser)) {
-    sessionStorage.setItem(SESSION_USER_KEY, urlUser);
-    return urlUser;
-  }
-  const storedUser = sessionStorage.getItem(SESSION_USER_KEY);
-  if (storedUser && VALID_USERS.has(storedUser)) {
-    return storedUser;
-  }
-  sessionStorage.setItem(SESSION_USER_KEY, 'user1');
-  return 'user1';
-}
-
-export default function App() {
-  const [activeUser, setActiveUser] = useState(getInitialUser);
-  const [activeTab, setActiveTab] = useState('book'); // 'book' | 'tickets'
-  const [selectedSeatIds, setSelectedSeatIds] = useState([]);
+export default function BookingApp({ session, page, navigate, onLogout, initialSeatIds }) {
+  const user = session.user;
+  const activeTab = page === '/tickets' && user ? 'tickets' : 'book';
+  const setActiveTab = (tab) => navigate(tab === 'tickets' ? '/tickets' : '/');
+  const [selectedSeatIds, setSelectedSeatIds] = useState(initialSeatIds);
   const [suggestedSeatIds, setSuggestedSeatIds] = useState(null);
   const [isSuggesting, setIsSuggesting] = useState(false);
   const [bookingReceipt, setBookingReceipt] = useState(null);
@@ -49,7 +31,7 @@ export default function App() {
   const [inFlight, setInFlight] = useState(false);
   const [toast, setToast] = useState(null);
 
-  const { seats, clockOffset, isLive, isLoading, refetchNow } = useSeats(activeUser);
+  const { seats, clockOffset, isLive, isLoading, refetchNow } = useSeats();
 
   const selectedRef = useRef(selectedSeatIds);
   selectedRef.current = selectedSeatIds;
@@ -64,10 +46,10 @@ export default function App() {
     setToast(null);
   }, []);
 
-  const loadBookings = useCallback(async (user) => {
+  const loadBookings = useCallback(async () => {
     setIsLoadingBookings(true);
     try {
-      const data = await fetchMyBookings(user);
+      const data = await fetchMyBookings();
       setMyBookings(Array.isArray(data.bookings) ? data.bookings : []);
       setBookingsError(null);
     } catch (err) {
@@ -77,10 +59,9 @@ export default function App() {
     }
   }, []);
 
-  // Load user's bought tickets on initial mount, user switch, and whenever My tickets tab opens.
   useEffect(() => {
-    loadBookings(activeUser);
-  }, [activeUser, activeTab, loadBookings]);
+    if (user) loadBookings();
+  }, [user?.id, activeTab, loadBookings]);
 
   // Derive active hold strictly from server seat data so page reloads restore state.
   const activeHold = useMemo(() => {
@@ -160,20 +141,6 @@ export default function App() {
     }
   }, [seats, showToast]);
 
-  const handleSelectUser = useCallback(
-    (nextUser) => {
-      clearPendingKeysForUser(activeUser);
-      sessionStorage.setItem(SESSION_USER_KEY, nextUser);
-      setActiveUser(nextUser);
-      setSelectedSeatIds([]);
-      setSuggestedSeatIds(null);
-      setBookingReceipt(null);
-      setMyBookings([]);
-      setToast(null);
-    },
-    [activeUser]
-  );
-
   // Kept stable with a ref so React.memo on Seat avoids re-rendering 500 buttons on updates.
   const handleToggleSeat = useCallback(
     (seatId) => {
@@ -226,6 +193,10 @@ export default function App() {
           await refetchNow();
           break;
         }
+        case 'ACTIVE_HOLD_EXISTS':
+          showToast('error', err.message);
+          await refetchNow();
+          break;
         case 'HOLD_EXPIRED':
           showToast(
             'error',
@@ -280,9 +251,10 @@ export default function App() {
 
   const handleHoldSeats = useCallback(async () => {
     if (selectedRef.current.length === 0 || inFlight) return;
+    if (!session.user) return navigate('/login', selectedRef.current);
     setInFlight(true);
     try {
-      await holdSeats(activeUser, selectedRef.current);
+      await holdSeats(session, selectedRef.current);
       setSelectedSeatIds([]);
       setSuggestedSeatIds(null);
       setBookingReceipt(null);
@@ -292,24 +264,24 @@ export default function App() {
     } finally {
       setInFlight(false);
     }
-  }, [activeUser, inFlight, refetchNow, handleApiError]);
+  }, [session, navigate, inFlight, refetchNow, handleApiError]);
 
   const handlePayHold = useCallback(
     async (holdId, simulateFail) => {
       if (!holdId || inFlight) return;
       setInFlight(true);
       try {
-        const receipt = await payHold(activeUser, holdId, simulateFail);
+        const receipt = await payHold(session, holdId, simulateFail);
         setBookingReceipt(receipt);
         await refetchNow();
-        loadBookings(activeUser);
+        loadBookings();
       } catch (err) {
         await handleApiError(err);
       } finally {
         setInFlight(false);
       }
     },
-    [activeUser, inFlight, refetchNow, loadBookings, handleApiError]
+    [session, inFlight, refetchNow, loadBookings, handleApiError]
   );
 
   const handleReleaseHold = useCallback(
@@ -317,7 +289,7 @@ export default function App() {
       if (!holdId || inFlight) return;
       setInFlight(true);
       try {
-        await releaseHold(activeUser, holdId);
+        await releaseHold(session, holdId);
         showToast('info', 'Hold released. Seats are available again.');
         await refetchNow();
       } catch (err) {
@@ -326,7 +298,7 @@ export default function App() {
         setInFlight(false);
       }
     },
-    [activeUser, inFlight, refetchNow, handleApiError, showToast]
+    [session, inFlight, refetchNow, handleApiError, showToast]
   );
 
   const handleHoldExpired = useCallback(() => {
@@ -341,26 +313,6 @@ export default function App() {
     setBookingReceipt(null);
   }, []);
 
-  const handleResetAllSeats = useCallback(async () => {
-    if (inFlight) return;
-    setInFlight(true);
-    try {
-      const data = await resetAllSeatsApi();
-      clearAllPendingKeys();
-      setSelectedSeatIds([]);
-      setSuggestedSeatIds(null);
-      setBookingReceipt(null);
-      setMyBookings([]);
-      setBookingsError(null);
-      await refetchNow();
-      showToast('info', `All ${data.seats} seats reset to unsold (AVAILABLE).`);
-    } catch (err) {
-      await handleApiError(err);
-    } finally {
-      setInFlight(false);
-    }
-  }, [inFlight, refetchNow, handleApiError, showToast]);
-
   return (
     <div className="app">
       <header className="header">
@@ -374,41 +326,24 @@ export default function App() {
           </span>
         </div>
 
-        <nav className="nav-tabs" aria-label="Primary views">
-          <button
-            type="button"
-            className={`nav-tabs__btn ${activeTab === 'book' ? 'nav-tabs__btn--active' : ''}`}
-            onClick={() => setActiveTab('book')}
-          >
-            Book seats
-          </button>
-          <button
-            type="button"
-            className={`nav-tabs__btn ${activeTab === 'tickets' ? 'nav-tabs__btn--active' : ''}`}
-            onClick={() => setActiveTab('tickets')}
-          >
-            My tickets ({myBookings.length})
-          </button>
-        </nav>
-
+        {user && (
+          <nav className="nav-tabs" aria-label="Primary views">
+            <button type="button" className={`nav-tabs__btn ${activeTab === 'book' ? 'nav-tabs__btn--active' : ''}`}
+              onClick={() => setActiveTab('book')}>Book seats</button>
+            <button type="button" className={`nav-tabs__btn ${activeTab === 'tickets' ? 'nav-tabs__btn--active' : ''}`}
+              onClick={() => setActiveTab('tickets')}>My tickets ({myBookings.length})</button>
+          </nav>
+        )}
         <div className="header__user">
-          <span className="active-user-label">
-            Active user: <strong>{activeUser}</strong>
-          </span>
-          <UserPicker
-            activeUser={activeUser}
-            onSelectUser={handleSelectUser}
-            disabled={inFlight}
-          />
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            disabled={inFlight}
-            onClick={handleResetAllSeats}
-            title="Clear all holds and bookings so every seat is unsold"
-          >
-            Reset all seats
-          </button>
+          {user ? (
+            <AccountMenu user={user} onTickets={() => setActiveTab('tickets')}
+              disabled={inFlight} onLogout={onLogout} />
+          ) : (
+            <>
+              <button className="btn btn--secondary" onClick={() => navigate('/login', selectedSeatIds)}>Log in</button>
+              <button className="btn btn--primary" onClick={() => navigate('/signup', selectedSeatIds)}>Sign up</button>
+            </>
+          )}
         </div>
       </header>
 
@@ -429,6 +364,7 @@ export default function App() {
           />
 
           <BookingPanel
+            guest={!user}
             selectedSeats={selectedSeats}
             soldSeats={soldSeats}
             myBookings={myBookings}
@@ -452,14 +388,14 @@ export default function App() {
             bookings={myBookings}
             isLoading={isLoadingBookings}
             error={bookingsError}
-            activeUser={activeUser}
-            onRefresh={() => loadBookings(activeUser)}
+            activeUser={user.fullName}
+            onRefresh={() => loadBookings()}
             onBackToSeats={() => setActiveTab('book')}
           />
         </main>
       )}
 
-      <LiveStats refreshTrigger={seats} />
+      <LiveStats refreshTrigger={seats} admin={user?.role === 'admin'} />
     </div>
   );
 }

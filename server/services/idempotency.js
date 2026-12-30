@@ -42,6 +42,9 @@ function extractIdempotencyKey(req) {
       'Idempotency-Key header is required on mutating requests'
     );
   }
+  if (raw.length > 255) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Idempotency-Key is too long');
+  }
   return raw.trim();
 }
 
@@ -86,4 +89,4 @@ async function runIdempotent(req, handlerFn, options = {}) {
   });
 }
 
-module.exports = { runIdempotent, computeRequestHash };
+module.exports = { runIdempotent };

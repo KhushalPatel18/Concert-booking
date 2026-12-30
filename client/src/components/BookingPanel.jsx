@@ -68,6 +68,7 @@ function SoldAndBoughtSummary({ soldSeats, myBookings, onOpenTickets }) {
 }
 
 export default function BookingPanel({
+  guest,
   selectedSeats,
   soldSeats,
   myBookings,
@@ -256,7 +257,7 @@ export default function BookingPanel({
             disabled={selectedSeats.length === 0 || inFlight}
             onClick={onHoldSeats}
           >
-            {inFlight ? 'Holding...' : 'Hold seats'}
+            {guest ? 'Log in to hold seats' : inFlight ? 'Holding...' : 'Hold seats'}
           </button>
           {selectedSeats.length > 0 ? (
             <button

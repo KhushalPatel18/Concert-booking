@@ -1,6 +1,6 @@
 const express = require('express');
 const asyncRoute = require('../middleware/asyncRoute');
-const { requireUser } = require('../middleware/user');
+const { requireUser, requireCsrf } = require('../middleware/user');
 const { runIdempotent } = require('../services/idempotency');
 const { bumpVersion } = require('../services/events');
 const {
@@ -21,7 +21,7 @@ function sendIdempotentResult(res, result) {
   return res.status(result.status).json(result.body);
 }
 
-router.post('/', requireUser, asyncRoute(async (req, res) => {
+router.post('/', requireUser, requireCsrf, asyncRoute(async (req, res) => {
   const result = await runIdempotent(
     req,
     (client) => createHoldInTx(client, req.userId, req.body.seatIds),
@@ -30,7 +30,7 @@ router.post('/', requireUser, asyncRoute(async (req, res) => {
   return sendIdempotentResult(res, result);
 }));
 
-router.post('/:id/pay', requireUser, asyncRoute(async (req, res) => {
+router.post('/:id/pay', requireUser, requireCsrf, asyncRoute(async (req, res) => {
   const result = await runIdempotent(
     req,
     (client) => {
@@ -42,7 +42,7 @@ router.post('/:id/pay', requireUser, asyncRoute(async (req, res) => {
   return sendIdempotentResult(res, result);
 }));
 
-router.delete('/:id', requireUser, asyncRoute(async (req, res) => {
+router.delete('/:id', requireUser, requireCsrf, asyncRoute(async (req, res) => {
   const result = await runIdempotent(req, (client) =>
     releaseHoldInTx(client, req.userId, req.params.id)
   );

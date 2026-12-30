@@ -45,7 +45,7 @@ async function transaction(work, { readOnly = false, reset = false, connectionPo
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     } else {
       await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-      // Writers can run together. The demo reset must exclude all of them
+      // Writers can run together. The isolated test reset must exclude all of them
       // before touching seats, holds or idempotency records in bulk.
       await client.query(reset
         ? 'SELECT pg_advisory_xact_lock(500, 1)'

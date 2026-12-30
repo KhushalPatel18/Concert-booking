@@ -1,23 +1,23 @@
 # Concert Seat Booking
 
-A React + Vite seat picker and Express API for a 500-seat venue. PostgreSQL keeps holds, sales, payment references and retry results across server restarts. One Express instance serves the UI and publishes live changes over Server-Sent Events (SSE).
+A React and Vite seat picker with an Express API and PostgreSQL. Guests can browse 500 seats and find adjacent seats. Customers can reserve up to six seats together, pay through the local mock and revisit their tickets. Accounts, sessions, bookings and retry responses survive server restarts.
 
-**Demo only.** Anyone can select any of the five demo users or invoke `POST /api/reset`. Reset permanently clears the entire show's bookings, holds and replay history. Use a dedicated demo database and keep real ticket data out of this deployment.
+The application uses one Express instance and a same-origin UI. It uses JavaScript throughout. [neon.ts](neon.ts) configures PostgreSQL for the Neon CLI. Authentication runs in Express without a separate provider.
 
 ## Quick start
 
-Use Node.js 22 LTS, npm, and a running PostgreSQL server. Stop the old development server before installing so Windows can release any loaded native modules. This project was tested with PostgreSQL 18. If using a version manager, select the version in `.node-version`.
+Use Node.js 22 LTS (22.12 or newer in the 22.x line), npm and PostgreSQL. Select [.node-version](.node-version) if using a version manager. On Windows, stop development servers before reinstalling dependencies so native modules are unlocked.
 
-1. In a terminal with PostgreSQL's `bin` directory on the path, create two databases. These examples use an existing local administrative role named `postgres`. Substitute your own role or create the databases in pgAdmin. The app role needs permission to create tables. The test role needs permission to create schemas in the test database.
+1. Create application and test databases on a local PostgreSQL server. Substitute your role for `postgres` or use pgAdmin. The app role needs permission to create tables. The test role needs permission to create schemas in the test database.
 
    ```sh
    createdb -h 127.0.0.1 -U postgres concert
    createdb -h 127.0.0.1 -U postgres concert_test
    ```
 
-2. Copy `.env.example` to `.env` in the repository root (`Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` in a POSIX shell). Set the local usernames and URL-encoded passwords for `DATABASE_URL` and `TEST_DATABASE_URL`. The server and CLI scripts read this file automatically. Shell variables take precedence. Never commit credentials.
+2. For a new local setup, copy [.env.example](.env.example) to `.env` in the repository root. Fill in the local usernames and URL-encoded passwords for `DATABASE_URL` and `TEST_DATABASE_URL`. If the checkout is already linked to Neon, preserve its environment file and use shell overrides for local runs. Check the target before applying migrations.
 
-3. From the repository root run the following commands.
+3. Run these commands from the repository root.
 
    ```sh
    npm ci --include=dev
@@ -27,26 +27,19 @@ Use Node.js 22 LTS, npm, and a running PostgreSQL server. Stop the old developme
    npm start
    ```
 
-Open [localhost:3000](http://localhost:3000) and a second tab with [user2](http://localhost:3000/?user=user2). Each tab keeps its demo user in session storage. For hot reload run `npm run dev` with Express on port 3000 and Vite on port 5173.
+Open [localhost:3000](http://localhost:3000). Sign up, log in, hold seats and choose **Pay now**. Find confirmed bookings under **My Tickets** in the account menu. To use two independent accounts at once, open separate browser profiles or a normal and a private window. Tabs in a single profile share the same session.
 
-### Use Neon for PostgreSQL
+For hot reload, run `npm run dev` with Express on port 3000 and Vite on port 5173. Vite proxies `/api` to Express. For HTTP development leave `NODE_ENV` at `development`.
 
-[neon.ts](neon.ts) is Neon CLI configuration. The app stays in JavaScript and uses the existing Express server and `pg` pool. PostgreSQL is the only Neon service this app needs. The web app still runs on your own Node host.
+### Neon and migrations
 
-On a new machine use [Neon CLI](https://neon.com/docs/cli/init) to link the intended project and branch. In an already linked checkout, run `neon env pull` to refresh the credentials. To apply configuration changes, review `neon config plan` and run `neon deploy`. Check the target branch before applying migrations. The generated `.neon` link and local credentials are gitignored.
+The server reads the root `.env` if present, otherwise `.env.local`. Shell variables take precedence. Credentials and the `.neon` link are gitignored. Keep secrets out of the browser bundle and avoid `VITE_` prefixes for server configuration.
 
-The server and database commands read the root `.env` if present, otherwise `.env.local`, matching the CLI's default destination. Keep the [pooled and direct URLs](https://neon.com/docs/connect/connection-pooling) for the same database together. The pooled `DATABASE_URL` handles app traffic, including transactions, and `npm run db:migrate` uses `DATABASE_URL_UNPOOLED` when supplied. If you override `DATABASE_URL` in the shell, pass both URLs there or migrations will use the shell's single URL.
-
-After linking, run `npm run db:migrate`, `npm run db:seed`, `npm run build` and `npm start`. Check `/api/health`, `/api/seats` and `/api/stats`. Keep `TEST_DATABASE_URL` pointed at a separate local database. Never use reset to verify a live database.
-
-If your system resolver refuses Neon DNS lookups, optionally set `NEON_DNS_SERVERS` in the local environment file to a comma-separated list of trusted DNS resolver IPs. This affects only IPv4 address resolution for PostgreSQL sockets to `*.neon.tech`. TLS still verifies the original hostname. Leave it unset on networks where DNS works. The periodic sweeper queries PostgreSQL even when nobody is using the UI, so stop local servers after testing to allow idle compute to suspend.
-
-### What happens to the data
-
-- `npm run db:migrate` applies pending SQL files from [server/migrations](server/migrations) in filename order inside a transaction. Add new numbered files for future changes. The migration ledger records each applied filename.
-- `npm run db:seed` inserts missing seats with `ON CONFLICT (id) DO NOTHING`. Startup runs the same insert before listening. Repeats preserve seat prices, existing holds and sold seats.
-- `npm run db:reset` is **destructive**. It targets `DATABASE_URL`. Only run it against a disposable demo database with Express stopped so its in-memory cache cannot go stale.
-- This is a fresh PostgreSQL schema. Previous local SQLite files stay untouched and are not imported. Keep those files and their associated WAL together if you need to migrate historical demo data separately.
+- Keep the [pooled and direct Neon URLs](https://neon.com/docs/connect/connection-pooling) on the same project, branch and database. Runtime queries use `DATABASE_URL` through a `pg` pool. The migration CLI prefers `DATABASE_URL_UNPOOLED`. If the shell overrides `DATABASE_URL`, it also needs to supply the matching direct URL to use a separate migration connection. Otherwise the CLI uses the shell's single URL.
+- `npm run db:migrate` applies pending numbered SQL files in one transaction with a migration lock and records them in `schema_migrations`. Run it before starting this version. For a Phase 1 upgrade, stop old writers first to prevent further anonymous bookings and avoid incompatible writes during the transition.
+- [002_accounts.sql](server/migrations/002_accounts.sql) adds users, sessions and ownership foreign keys. Each pre-account owner gets an archived record with its original ID and no credentials. Existing sales remain sold. Historical bookings and replay records stay with their original owner. No customer can sign up to claim them.
+- `npm run db:seed` and server startup insert missing seats using `ON CONFLICT (id) DO NOTHING`. Neither clears sales or other existing state. The application has no public reset.
+- If a local resolver blocks Neon DNS, `NEON_DNS_SERVERS` optionally provides a comma-separated list of trusted DNS resolver IPs for IPv4 lookups on `*.neon.tech`. TLS still verifies the original hostname. Stop idle local servers when finished because the cleanup timer queries the database periodically.
 
 ### Configuration
 
@@ -61,9 +54,43 @@ If your system resolver refuses Neon DNS lookups, optionally set `NEON_DNS_SERVE
 | `HOLD_TTL_SECONDS` | 300 | Lifetime in seconds. The example file and Render set 120 |
 | `MAX_SEATS_PER_HOLD` | 6 | Maximum seats in one request, matching the UI |
 | `SEAT_ROWS`, `SEATS_PER_ROW` | 10, 50 | Seed layout A–J, 1–50 |
-| `SWEEP_INTERVAL_SECONDS` | 5 | Expired hold cleanup interval |
+| `SWEEP_INTERVAL_SECONDS` | 5 | Cleanup interval for expired holds and sessions |
 | `RATE_LIMIT_WINDOW_SECONDS` | 10 | Rate limiter window |
 | `RATE_LIMIT_READ_MAX`, `RATE_LIMIT_WRITE_MAX` | 120, 20 | Read and write requests per user and IP per window |
+| `NODE_ENV` | Development if unset | Set to `production` on the HTTPS service |
+| `SESSION_SECRET` | Random per process in development | Stable random secret of at least 32 bytes required in production for CSRF tokens |
+| `SESSION_TTL_SECONDS` | 604800 | Fixed session lifetime in seconds (seven days) |
+| `AUTH_RATE_LIMIT_MAX` | 12 | Combined signup and login attempts per IP per minute |
+| `TRUST_PROXY_HOPS` | 0 | Trusted reverse proxy count. Direct connections ignore forwarded IPs. |
+
+Generate a private session secret once and save it in the host's secret store.
+
+```sh
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+## Accounts and API
+
+- `GET /api/auth/me` returns `{ user, csrfToken }`. A guest has `user: null` and a guest cookie. Keep the cookie and send the token as `X-CSRF-Token` on every POST and DELETE.
+- `POST /api/auth/signup` accepts `fullName`, `email` and a 15–128 character `password`. It creates a customer and returns `201`. Passwords are hashed with Argon2id. Email uniqueness is case-insensitive after trimming and lowercasing.
+- `POST /api/auth/login` accepts `email` and `password`. Use the new session cookie and CSRF token it returns. `POST /api/auth/logout` revokes that session. Cookies are HttpOnly and SameSite=Lax. Production uses a Secure host-only cookie and requires HTTPS.
+- The current user comes from the server session. Only the owner can pay, cancel or retrieve their tickets. All hold mutations also require `Idempotency-Key`. [API reference and errors](ARCHITECTURE.md#c-api-list) includes request and response examples.
+
+### Admin access
+
+Public signup always creates a customer. To promote an existing customer, first verify the person's identity and the exact account UUID independently. Email possession is not verified by the application. A trusted operator with database access can check the target in a private SQL console.
+
+```sql
+SELECT id, full_name, email, role FROM users WHERE NOT archived
+```
+
+Run the following command against the intended database with the verified UUID.
+
+```sh
+npm run admin:promote -- <verified-account-uuid>
+```
+
+The command excludes archived users and revokes existing sessions for the promoted account. Log in again to access `GET /api/metrics`. Admin access does not bypass booking ownership. There is no admin dashboard in this phase.
 
 ## How it works
 
@@ -71,7 +98,7 @@ If your system resolver refuses Neon DNS lookups, optionally set `NEON_DNS_SERVE
 
 A seat moves from `AVAILABLE` to `HELD` to `SOLD`. Cancellation or expiry returns an unpaid seat to inventory. For example, if two users request A1+A2 and A2+A3, both transactions need A2. PostgreSQL lets one lock it first. The other waits, checks the updated row, then returns `409 SEAT_TAKEN` without changing the other seat.
 
-Every hold locks the full requested set with `SELECT ... ORDER BY row_label, number FOR UPDATE` and validates availability before making changes. Consistent lock ordering prevents opposing requests from acquiring the same seats in reverse order. Payment locks the hold and its seats, verifies ownership and expiry, and writes one booking per seat. `UNIQUE (seat_id)` on `bookings` is the final database safeguard. See the [transaction details](ARCHITECTURE.md#g-transaction-order-and-expiry).
+First, Express locks the customer's PostgreSQL row. Even two sessions requesting disjoint seats for the same account must take turns. A live hold blocks a second one until payment, cancellation or expiry. Every hold locks the full requested set with `SELECT ... ORDER BY row_label, number FOR UPDATE` and validates availability before making changes. Consistent lock ordering prevents opposing requests from acquiring the same seats in reverse order. Payment locks the hold and its seats, verifies ownership and expiry, and writes one booking per seat. `UNIQUE (seat_id)` on `bookings` is the final database safeguard. See the [transaction details](ARCHITECTURE.md#g-transaction-order-and-expiry).
 
 ### Expiry and payments
 
@@ -84,123 +111,31 @@ The mock payment makes no network requests. Passing `{"simulate":"fail"}` return
 Hold, pay and release require an `Idempotency-Key`. A PostgreSQL transaction advisory lock serializes requests for the same user and key, including the first insertion. The transaction checks the saved request hash, performs the operation and stores the response. Retries get the original status and JSON with `Idempotent-Replay: true`, including deterministic business errors. A different method, target or canonical payload returns `422 IDEMPOTENCY_KEY_REUSED`. The client reuses the key after a network failure or timeout.
 
 ### Live updates, caching, and ETag
+
 Clients subscribe to `GET /api/events` (SSE) for `seats-changed` events whenever a hold, pay, release, or sweep mutates state (with a 25s heartbeat comment and a 10s fallback poll in the UI). On the server, `GET /api/seats` caches the shared computed seat map by monotonic state `version` and invalidates no later than the earliest active `expires_at`, then layers per-user `mine` fields and returns an `ETag` supporting `If-None-Match` (`304 Not Modified`).
 
 ### Price tiers and smart seat finder
+
 Rows are seeded with three integer paise tiers (`A`–`B` = `500000` Premium, `C`–`E` = `300000` Standard, `F`–`J` = `150000` Economy), and the UI derives tiers directly from each seat's `pricePaise` column with a per-tier breakdown in the booking panel. `GET /api/seats/suggest?count=N` locates the closest contiguous available block to the center of the middle rows without holding it.
 
 ### Rate limiting and metrics
-An in-memory fixed-window limiter (`server/middleware/rateLimit.js`) enforces `RATE_LIMIT_READ_MAX` (120) reads and `RATE_LIMIT_WRITE_MAX` (20) mutations per `RATE_LIMIT_WINDOW_SECONDS` (10s) keyed by `X-User-Id + IP`, returning `429 RATE_LIMITED` with `Retry-After` (the concurrency suite overrides both to `5000` on its spawned server so 200-way write and 500-way read stress tests do not trip it). `GET /api/metrics` exposes status-class counts, 409/410 counters, 5-minute p50/p99 hold and pay latencies, active SSE clients, and `oversell`.
 
-## API reference with curl
-
-```bash
-BASE_URL="http://localhost:3000"
-```
-
-### Happy-path walkthrough and endpoints
-
-1. **Health check (`GET /api/health`)**
-   ```bash
-   curl -s "$BASE_URL/api/health"
-   # {"ok":true,"service":"seat-booking","time":"2026-12-09T08:00:00.000Z","seats":500,"dbPath":"postgresql","holdTtlSeconds":300}
-   ```
-
-2. **List seats (`GET /api/seats`)** — optional `X-User-Id` (`user1`..`user5`) enables `mine: true` on your active holds:
-   ```bash
-   curl -s -H "X-User-Id: user1" "$BASE_URL/api/seats"
-   # {"serverTime":1765267200000,"seats":[{"id":"A1","row":"A","number":1,"pricePaise":500000,"status":"AVAILABLE","mine":false}, ...]}
-   ```
-   Errors: `500 INTERNAL_ERROR`.
-
-3. **Create hold (`POST /api/holds`)**
-   ```bash
-   curl -s -X POST "$BASE_URL/api/holds" \
-     -H "Content-Type: application/json" \
-     -H "X-User-Id: user1" \
-     -H "Idempotency-Key: hold-a1-a2-1" \
-     -d '{"seatIds":["A1","A2"]}'
-   # 201: {"holdId":"hold_...","seatIds":["A1","A2"],"totalPaise":1000000,"expiresAt":1765267500000,"serverTime":1765267200000}
-   ```
-   Errors: `400 VALIDATION_ERROR`, `400 MISSING_USER`, `400 MISSING_IDEMPOTENCY_KEY`, `404 NOT_FOUND`, `409 SEAT_TAKEN`, `422 IDEMPOTENCY_KEY_REUSED`, `500 INTERNAL_ERROR`.
-
-4. **Pay for hold (`POST /api/holds/:id/pay`)** — pass `{"simulate":"fail"}` to trigger `402 PAYMENT_FAILED`:
-   ```bash
-   curl -s -X POST "$BASE_URL/api/holds/<holdId>/pay" \
-     -H "Content-Type: application/json" \
-     -H "X-User-Id: user1" \
-     -H "Idempotency-Key: pay-a1-a2-1" \
-     -d '{}'
-   # 200: {"holdId":"hold_...","bookingIds":["bkg_...","bkg_..."],"seatIds":["A1","A2"],"totalPaise":1000000,"paymentReference":"pay_..."}
-   ```
-   Errors: `400 VALIDATION_ERROR`, `400 MISSING_USER`, `400 MISSING_IDEMPOTENCY_KEY`, `402 PAYMENT_FAILED`, `403 NOT_HOLD_OWNER`, `404 NOT_FOUND`, `409 HOLD_ALREADY_PAID`, `410 HOLD_EXPIRED`, `422 IDEMPOTENCY_KEY_REUSED`, `500 INTERNAL_ERROR`.
-
-5. **Release hold (`DELETE /api/holds/:id`)**
-   ```bash
-   curl -s -X DELETE "$BASE_URL/api/holds/<holdId>" \
-     -H "X-User-Id: user1" \
-     -H "Idempotency-Key: del-hold-1"
-   # 200: {"holdId":"hold_...","status":"CANCELLED"}
-   ```
-   Errors: `400 MISSING_USER`, `400 MISSING_IDEMPOTENCY_KEY`, `403 NOT_HOLD_OWNER`, `404 NOT_FOUND`, `409 HOLD_ALREADY_PAID`, `422 IDEMPOTENCY_KEY_REUSED`, `500 INTERNAL_ERROR`.
-
-6. **Stats and integrity check (`GET /api/stats`)**
-   ```bash
-   curl -s "$BASE_URL/api/stats"
-   # {"ok":true,"serverTime":1765267210000,"seats":{"total":500,"available":498,"held":0,"sold":2},"holds":{"active":0,"paid":1,"cancelled":0,"expired":0},"bookings":{"count":2,"revenuePaise":1000000},"violations":[]}
-   ```
-   Errors: `429 RATE_LIMITED`, `500 INTERNAL_ERROR`.
-
-7. **Suggest best N adjacent seats (`GET /api/seats/suggest?count=4`)**
-   ```bash
-   curl -s "$BASE_URL/api/seats/suggest?count=4"
-   # {"seatIds":["E24","E25","E26","E27"],"row":"E","totalPaise":1200000}
-   ```
-   Errors: `400 VALIDATION_ERROR`, `404 NOT_FOUND`, `429 RATE_LIMITED`, `500 INTERNAL_ERROR`.
-
-8. **My paid bookings (`GET /api/bookings/mine`)**
-   ```bash
-   curl -s -H "X-User-Id: user1" "$BASE_URL/api/bookings/mine"
-   # {"bookings":[{"holdId":"hold_...","seatIds":["A1","A2"],"totalPaise":1000000,"paymentReference":"pay_...","createdAt":1765267205000}]}
-   ```
-   Errors: `400 MISSING_USER`, `429 RATE_LIMITED`, `500 INTERNAL_ERROR`.
-
-9. **Live SSE events (`GET /api/events`) and metrics (`GET /api/metrics`)**
-   ```bash
-   curl -N "$BASE_URL/api/events"
-   curl -s "$BASE_URL/api/metrics"
-   ```
-
-10. **Destructive demo reset of all seats (`POST /api/reset`)**
-    ```bash
-    curl -s -X POST "$BASE_URL/api/reset"
-    # {"ok":true,"seats":500}
-    ```
-
-## Error codes
-
-All errors return `{ "error": { "code": "...", "message": "..." } }`:
-
-| HTTP | Code | Meaning |
-|---|---|---|
-| 400 | `VALIDATION_ERROR` | Bad input (empty seat list, too many seats, malformed ids) |
-| 400 | `MISSING_USER` | `X-User-Id` missing or not a valid user |
-| 400 | `MISSING_IDEMPOTENCY_KEY` | Required header absent on a mutating request |
-| 402 | `PAYMENT_FAILED` | Mock payment declined |
-| 403 | `NOT_HOLD_OWNER` | Hold belongs to another user |
-| 404 | `NOT_FOUND` | Unknown route, seat, or hold |
-| 409 | `SEAT_TAKEN` | At least one requested seat is not available |
-| 409 | `HOLD_ALREADY_PAID` | Hold was already paid |
-| 410 | `HOLD_EXPIRED` | Hold expired (server-time check) |
-| 422 | `IDEMPOTENCY_KEY_REUSED` | Same key sent with a different request body |
-| 429 | `RATE_LIMITED` | Rate limit exceeded (`Retry-After` header set) |
-| 500 | `INTERNAL_ERROR` | Unexpected failure |
+The API checks IP limits before session lookup and applies independent account limits after authentication. A blocked request returns `429` with `Retry-After`. Public `GET /api/stats` gives aggregate inventory, revenue and integrity status. Admins can see integrity details and metrics including p50/p99 latency, booking conflicts, SSE clients and oversell count.
 
 ## Testing
 
-Run `npm test` with PostgreSQL running and `TEST_DATABASE_URL` configured. The harness requires a loopback host, a database name ending in `_test` and a name different from the application database. It creates a random schema, limits the search path to that schema, runs migrations and seed, starts Express on a temporary port and drops the schema at the end. It never falls back to `DATABASE_URL`. No running app is needed.
+Use a local, disposable PostgreSQL database. All three runners require `TEST_DATABASE_URL`, a loopback hostname and a distinct database name ending in `_test`. They override both connection URLs, create a random schema, restrict the search path, migrate, seed and drop only that schema after testing. No separately running app is necessary. Never point tests at Neon.
 
-The report goes to `docs/concurrency-test-output.txt`. Set `TEST_SEED` to reproduce the random seat selections from a previous run.
+Install Chrome, Edge or Playwright Chromium. If needed, run `npx playwright install chromium`. From the root, `npm test` runs all of the following in sequence.
+
+| Command | Coverage |
+|---|---|
+| `npm run test:concurrency` | 19 authenticated PostgreSQL integration tests, including the original 11 booking tests |
+| `npm run test:production` | Required secret, Secure cookie flags, disabled reset and auth rate limiting on a local server in production mode |
+| `npm run build` | Production Vite bundle |
+| `npm run test:browser` | Playwright runs the built UI in two browser contexts at desktop and mobile widths, checks guest selection, signup, login, holds, payment, private tickets, reload and cross-tab logout |
+
+The concurrency harness enables reset only inside its isolated test schema. It requires a signed-in admin and CSRF. Leave `ENABLE_TEST_RESET` and `TEST_DATABASE_URL` unset on deployed services. The report goes to `docs/concurrency-test-output.txt`. Set `TEST_SEED` to reproduce random seat selections.
 
 | Test | What it verifies |
 |---|---|
@@ -215,8 +150,9 @@ The report goes to `docs/concurrency-test-output.txt`. Set `TEST_SEED` to reprod
 | 9 | A payment that waits for a seat lock past expiry fails |
 | 10 | Payment and release racing each other leave both seats in the same state |
 | 11 | A forced write failure rolls back the hold, SSE skips failures and replays, and suggestions, metrics and reset work |
-
-The optional Bash walkthrough in `scripts/smoke.sh` writes bookings. It requires `BASE_URL` pointing to a separate loopback test server with a fresh disposable database and `HOLD_TTL_SECONDS=5`.
+| 12–15 | Registration, duplicate email races, login failures, session rotation and persistence, logout, expiry, forged identity headers and CSRF |
+| 16–17 | Admin promotion and revocation, two customers competing for one seat, private hold details and booking ownership |
+| 18–19 | Two sessions for one account competing for 20 disjoint seats, immediate rebooking after expiry and migration of historical records |
 
 ## Design note for 50,000 seats and 500,000 users in ten minutes
 
@@ -229,28 +165,23 @@ The optional Bash walkthrough in `scripts/smoke.sh` writes bookings. It requires
 
 ## Deploy to Render
 
-[render.yaml](render.yaml) defines a **single web instance**. It provisions no database. Use an existing managed PostgreSQL database dedicated to this demo.
+[render.yaml](render.yaml) uses a single Node 22 web service with an existing PostgreSQL database. Before releasing this version, review which Neon branch will receive migration 002 and stop the previous application.
 
-1. Obtain a PostgreSQL URL from the provider. Use a reachable endpoint with a hostname covered by the certificate, allow network access from your web service, and provide a role that can run the migrations and write the tables.
-2. Set `DATABASE_URL` as a secret on the web service. The [Render Blueprint](https://render.com/docs/blueprint-spec) uses `sync: false`. Enter the secret on initial creation or set it manually on an existing service. For Neon, also set `DATABASE_URL_UNPOOLED` as a service secret for migrations. Leave `TEST_DATABASE_URL` unset in deployment.
-3. Remote connections use verified TLS by default. `sslmode=require`, `verify-ca` and `verify-full` use certificate and hostname verification. For a private CA, mount the provider's PEM bundle as a secret file and set `DATABASE_SSL_CA` to its path. Only loopback hosts default to unencrypted connections. Use `sslmode=verify-full` to enable TLS there. The [pg TLS options](https://node-postgres.com/features/ssl) are configured separately from the URL.
-4. The build runs `npm ci --include=dev && npm run build`. Startup runs `npm run db:migrate && npm start`, which also seeds missing seats. Verify `GET /api/health` reports 500 seats. The compatibility field `dbPath` contains only `"postgresql"`.
+1. Provide the pooled `DATABASE_URL` and direct `DATABASE_URL_UNPOOLED` as private service variables. The [Render Blueprint](https://render.com/docs/blueprint-spec) generates `SESSION_SECRET`. Verify the secret on existing services and keep it stable across restarts.
+2. Use HTTPS and `NODE_ENV=production`. Configure `TRUST_PROXY_HOPS` for the actual [Express proxy chain](https://expressjs.com/en/guide/behind-proxies.html). Use `1` only if every request passes through one trusted proxy that sets the client address. An incorrect value can let clients spoof IPs or group all visitors under one limit.
+3. Remote PostgreSQL connections verify certificates and hostnames, including for `sslmode=require`. For a private CA, mount the provider's PEM bundle and set `DATABASE_SSL_CA`. Only loopback hosts allow `sslmode=disable`.
+4. Build with `npm ci --include=dev && npm run build`. Startup runs `npm run db:migrate && npm start`. Verify `GET /api/health` reports 500 seats and test login over HTTPS.
 
-The managed database retains state independently of the web service's filesystem. The cache, SSE clients, counters, rate limits and sweeper are local to one Node process. Running multiple instances would require coordinated invalidation and event delivery. This demo still uses mock payments, five selectable identities and a public reset. Authentication and access controls belong to a later phase.
+PostgreSQL persists state across releases. The seat cache, SSE broadcasts, rate limits, counters and sweeper are process-local. Keep one Express instance until cross-instance coordination has been implemented and tested. Payments remain simulated.
 
 ## Project structure
 
-```text
-server/
-  config.js, db.js            Environment, TLS, pool, transaction helper and clock
-  migrate.js, migrations/     Versioned SQL and migration runner
-  seed.js                     Idempotent seat catalog
-  index.js, middleware/       Express, startup, rate limiting and demo users
-  routes/, services/          API handlers, transactions, cache, SSE and metrics
-client/                       React, Vite, countdown, tickets and seat finder
-scripts/
-  concurrency-test.js         HTTP contention tests and server lifecycle
-  postgres-tests.js           Restart, lock timing, rollback and live events
-  test-database.js            Database safety checks and disposable schemas
-  reset-db.js, smoke.sh       Explicit reset and local smoke walkthrough
-```
+| Location | Responsibility |
+|---|---|
+| `server/config.js`, `server/db.js` | Environment, TLS, pool, clock and transactions |
+| `server/migrate.js`, `server/migrations/`, `server/seed.js` | Versioned schema and seat catalog |
+| `server/index.js`, `server/middleware/` | App startup, session verification, authorization, CSRF and limits |
+| `server/routes/`, `server/services/` | Accounts, booking transactions, cache, event stream and metrics |
+| `client/src/` | React session handling, authentication forms, seat finder, countdown and tickets |
+| `scripts/promote-admin.js` | Operator-only role change |
+| `scripts/*test*.js` | Isolated database, authenticated HTTP clients, integration and browser tests |

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fetchMetrics, fetchStats } from '../api.js';
 
-export default function LiveStats({ refreshTrigger }) {
+export default function LiveStats({ refreshTrigger, admin }) {
   const [isOpen, setIsOpen] = useState(false);
   const [metrics, setMetrics] = useState(null);
   const [stats, setStats] = useState(null);
@@ -9,14 +9,14 @@ export default function LiveStats({ refreshTrigger }) {
 
   const load = useCallback(async () => {
     try {
-      const [m, s] = await Promise.all([fetchMetrics(), fetchStats()]);
+      const [m, s] = await Promise.all([admin ? fetchMetrics() : null, fetchStats()]);
       setMetrics(m);
       setStats(s);
       setError(null);
     } catch (err) {
       setError(err?.message || 'Unable to load stats');
     }
-  }, []);
+  }, [admin]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -31,9 +31,9 @@ export default function LiveStats({ refreshTrigger }) {
       open={isOpen}
       onToggle={(e) => setIsOpen(e.currentTarget.open)}
     >
-      <summary className="live-stats__summary">Live stats &amp; metrics</summary>
+      <summary className="live-stats__summary">{admin ? 'Live stats & metrics' : 'Live stats'}</summary>
       {error ? <p className="live-stats__error">{error}</p> : null}
-      {metrics && stats ? (
+      {stats ? (
         <div className="live-stats__grid">
           <div className="live-stats__card">
             <span className="live-stats__label">Seats</span>
@@ -41,6 +41,7 @@ export default function LiveStats({ refreshTrigger }) {
               {stats.seats.available} avail / {stats.seats.held} held / {stats.seats.sold} sold
             </strong>
           </div>
+          {metrics && <>
           <div className="live-stats__card">
             <span className="live-stats__label">Holds</span>
             <strong>
@@ -69,9 +70,10 @@ export default function LiveStats({ refreshTrigger }) {
               {metrics.sseClients} connected / oversell: {metrics.oversell}
             </strong>
           </div>
+          </>}
         </div>
       ) : (
-        <p className="live-stats__loading">Loading metrics...</p>
+        <p className="live-stats__loading">Loading stats...</p>
       )}
     </details>
   );

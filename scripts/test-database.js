@@ -6,8 +6,9 @@ async function createTestDatabase() {
   if (!url) throw new Error('TEST_DATABASE_URL is required. Tests never default to DATABASE_URL.');
   const test = databaseConfig(url);
   const app = process.env.DATABASE_URL && databaseConfig(process.env.DATABASE_URL);
+  const direct = process.env.DATABASE_URL_UNPOOLED && databaseConfig(process.env.DATABASE_URL_UNPOOLED);
   if (!['127.0.0.1', 'localhost', '::1'].includes(test.host) ||
-      !/^[a-z0-9_]+_test$/i.test(test.database) || test.database === app?.database) {
+      !/^[a-z0-9_]+_test$/i.test(test.database) || [app?.database, direct?.database].includes(test.database)) {
     throw new Error('Use a separate loopback PostgreSQL database with a name ending in _test');
   }
 
@@ -15,6 +16,7 @@ async function createTestDatabase() {
   // inherits the same schema-only search path, without a public fallback.
   const schema = 'concert_' + crypto.randomBytes(16).toString('hex');
   process.env.DATABASE_URL = url;
+  process.env.DATABASE_URL_UNPOOLED = url;
   process.env.PGOPTIONS = `-c search_path=${schema}`;
   const { pool } = require('../server/db');
   let created = false;

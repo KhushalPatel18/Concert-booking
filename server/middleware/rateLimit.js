@@ -14,44 +14,38 @@ const cleanupTimer = setInterval(() => {
 }, 30_000);
 cleanupTimer.unref();
 
-/**
- * Fixed-window in-memory rate limiter keyed by bucket (read/write), X-User-Id, and IP.
- * Health checks are exempted so platform liveness probes are never throttled.
- */
-function rateLimitMiddleware(req, res, next) {
-  if (req.path === '/health') {
-    return next();
-  }
-
-  const windowMs = Math.max(1000, config.RATE_LIMIT_WINDOW_SECONDS * 1000);
-  const isWrite = MUTATING_METHODS.has(req.method);
-  const max = isWrite ? config.RATE_LIMIT_WRITE_MAX : config.RATE_LIMIT_READ_MAX;
-  const userId = req.get('X-User-Id') || 'anon';
-  const ip = req.ip || 'unknown';
-  const bucketKey = `${isWrite ? 'w' : 'r'}:${userId}:${ip}`;
-
+function consume(res, key, limit, windowMs) {
   const now = Date.now();
-  let entry = buckets.get(bucketKey);
-
-  if (!entry || entry.resetAt <= now) {
-    entry = { count: 0, resetAt: now + windowMs };
-    buckets.set(bucketKey, entry);
+  let bucket = buckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + windowMs };
+    buckets.set(key, bucket);
   }
-
-  entry.count += 1;
-
-  if (entry.count > max) {
-    const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
-    res.set('Retry-After', String(retryAfter));
-    return res.status(429).json(
-      formatError(
-        'RATE_LIMITED',
-        `Too many ${isWrite ? 'mutating' : 'read'} requests. Retry after ${retryAfter}s.`
-      )
-    );
-  }
-
-  return next();
+  if (++bucket.count <= limit) return true;
+  const after = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+  res.set('Retry-After', String(after));
+  res.status(429).json(formatError('RATE_LIMITED', `Too many requests. Retry after ${after}s.`));
+  return false;
 }
 
-module.exports = { rateLimitMiddleware };
+// Apply the IP cap before resolving sessions, and an independent account cap afterwards.
+function limitRequests(scope, identity) {
+  return (req, res, next) => {
+    const id = identity(req);
+    if (req.path === '/health' || !id) return next();
+    const write = MUTATING_METHODS.has(req.method);
+    const key = `${scope}:${write ? 'w' : 'r'}:${id}`;
+    const limit = write ? config.RATE_LIMIT_WRITE_MAX : config.RATE_LIMIT_READ_MAX;
+    if (consume(res, key, limit, Math.max(1, config.RATE_LIMIT_WINDOW_SECONDS) * 1000)) next();
+  };
+}
+
+function limitAuth(req, res, next) {
+  if (consume(res, 'auth:' + req.ip, config.AUTH_RATE_LIMIT_MAX, 60000)) next();
+}
+
+module.exports = {
+  limitIp: limitRequests('ip', (req) => req.ip || 'unknown'),
+  limitUser: limitRequests('account', (req) => req.userId),
+  limitAuth,
+};

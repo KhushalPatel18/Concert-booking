@@ -66,6 +66,7 @@ async function buildSharedCache(version) {
     serverTime: now,
     loadedAt: performance.now(),
     baseSeats,
+    owners: new Set(baseSeats.filter((s) => s.holdUserId).map((s) => s.holdUserId)),
     userProjections: new Map(),
   };
 }
@@ -92,7 +93,7 @@ async function getSharedCache() {
 }
 
 function getUserProjection(cache, userId) {
-  const cacheKey = userId || '';
+  const cacheKey = cache.owners.has(userId) ? userId : null;
   const existing = cache.userProjections.get(cacheKey);
   if (existing) {
     return existing;
@@ -123,7 +124,10 @@ function getUserProjection(cache, userId) {
   const etag = `"${digest}"`;
 
   const projection = { seats, etag };
-  cache.userProjections.set(cacheKey, projection);
+  // Cache the public projection and only a bounded number of owner views.
+  if (cacheKey === null || cache.userProjections.size < 16) {
+    cache.userProjections.set(cacheKey, projection);
+  }
   return projection;
 }
 
@@ -136,11 +140,6 @@ async function listSeatsWithETag(userId = null) {
     seats,
     etag,
   };
-}
-
-async function listSeats(userId = null) {
-  const { serverTime, seats } = await listSeatsWithETag(userId);
-  return { serverTime, seats };
 }
 
 /**
@@ -163,7 +162,7 @@ async function suggestSeats(rawCount) {
     );
   }
 
-  const { seats } = await listSeats(null);
+  const { seats } = await listSeatsWithETag();
   const rowMap = new Map();
   for (const seat of seats) {
     let rowList = rowMap.get(seat.row);
@@ -248,7 +247,6 @@ async function suggestSeats(rawCount) {
 }
 
 module.exports = {
-  listSeats,
   listSeatsWithETag,
   suggestSeats,
 };

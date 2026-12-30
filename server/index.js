@@ -12,10 +12,11 @@ const statsRouter = require('./routes/stats');
 const eventsRouter = require('./routes/events');
 const bookingsRouter = require('./routes/bookings');
 const metricsRouter = require('./routes/metrics');
-const resetRouter = require('./routes/reset');
+const authRouter = require('./routes/auth');
+const { readSession } = require('./middleware/user');
 const { startSweeper, stopSweeper } = require('./services/sweeper');
 const { closeAllEvents } = require('./services/events');
-const { rateLimitMiddleware } = require('./middleware/rateLimit');
+const { limitIp, limitUser } = require('./middleware/rateLimit');
 const { metricsMiddleware } = require('./services/metrics');
 
 const app = express();
@@ -23,7 +24,8 @@ const PORT = config.PORT;
 const clientDistDir = path.join(__dirname, '..', 'client', 'dist');
 const clientIndexHtml = path.join(clientDistDir, 'index.html');
 
-app.use(express.json());
+if (config.TRUST_PROXY_HOPS > 0) app.set('trust proxy', config.TRUST_PROXY_HOPS);
+app.use(express.json({ limit: '16kb' }));
 
 // Never cache dynamic API responses, track metrics, and apply rate limits.
 app.use('/api', (req, res, next) => {
@@ -31,7 +33,7 @@ app.use('/api', (req, res, next) => {
   next();
 });
 app.use('/api', metricsMiddleware);
-app.use('/api', rateLimitMiddleware);
+app.use('/api', limitIp);
 
 // Liveness endpoint used by health checks and the client dev proxy smoke test.
 app.get('/api/health', asyncRoute(async (req, res) => {
@@ -46,13 +48,23 @@ app.get('/api/health', asyncRoute(async (req, res) => {
   });
 }));
 
+// The event stream is identical for every viewer and carries no user or seat data.
+app.use('/api/events', eventsRouter);
+app.use('/api', readSession, limitUser);
+app.use('/api/auth', authRouter);
 app.use('/api/seats', seatsRouter);
 app.use('/api/holds', holdsRouter);
 app.use('/api/stats', statsRouter);
-app.use('/api/events', eventsRouter);
 app.use('/api/bookings', bookingsRouter);
 app.use('/api/metrics', metricsRouter);
-app.use('/api/reset', resetRouter);
+if (process.env.NODE_ENV === 'test' && process.env.ENABLE_TEST_RESET === 'true' &&
+    process.env.DATABASE_URL === process.env.TEST_DATABASE_URL &&
+    /^-c search_path=concert_[0-9a-f]{32}$/.test(process.env.PGOPTIONS || '')) {
+  const target = config.databaseConfig(process.env.DATABASE_URL);
+  if (['localhost', '127.0.0.1', '::1'].includes(target.host) && target.database.endsWith('_test')) {
+    app.use('/api/reset', require('./routes/reset'));
+  }
+}
 
 // JSON 404 handler scoped to /api/* so unknown API routes never return HTML.
 app.use('/api', (req, res) => {
@@ -109,7 +121,8 @@ app.use((err, req, res, _next) => {
     status >= 500 ? 'An unexpected internal error occurred' : err.message || 'Request failed';
 
   if (status >= 500) {
-    console.error(err);
+    // Database errors may contain row details. Keep credentials and PII out of logs.
+    console.error('Request failed', err.name, err.code || status);
   }
 
   return res.status(status).json(formatError(code, message, err.details));
@@ -117,10 +130,9 @@ app.use((err, req, res, _next) => {
 
 // Only bind a listening socket when executed directly; tests import `app` without listening.
 async function start() {
+  // Refuse to serve a partially migrated database with broken login or expiry cleanup.
+  await pool.query('SELECT token_hash FROM sessions LIMIT 0');
   await seed();
-  if (!process.env.NODE_ENV) {
-    process.env.NODE_ENV = 'production';
-  }
   startSweeper();
   const host = process.env.NODE_ENV === 'test' ? '127.0.0.1' : '0.0.0.0';
   const server = app.listen(PORT, host, () => {
