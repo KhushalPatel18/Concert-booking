@@ -10,9 +10,18 @@ function intEnv(name, defaultValue) {
   return Number.isNaN(parsed) ? defaultValue : parsed;
 }
 
-// npm workspace scripts can run from server/ or the repository root.
-const envPath = path.resolve(__dirname, '..', '.env');
-if (fs.existsSync(envPath)) process.loadEnvFile(envPath);
+// Match Neon CLI's file choice, including when npm runs from server/.
+// A shell override must never pair a local app URL with a file's production migration URL.
+const shellDatabaseUrl = process.env.DATABASE_URL;
+const shellDirectUrl = process.env.DATABASE_URL_UNPOOLED;
+const envPath = ['.env', '.env.local']
+  .map((file) => path.resolve(__dirname, '..', file))
+  .find((file) => fs.existsSync(file));
+if (envPath) process.loadEnvFile(envPath);
+
+const migrationUrl = shellDatabaseUrl
+  ? shellDirectUrl || shellDatabaseUrl
+  : process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL;
 
 function databaseConfig(connectionString) {
   if (!connectionString || !URL.canParse(connectionString)) {
@@ -49,6 +58,7 @@ function databaseConfig(connectionString) {
 module.exports = {
   PORT: intEnv('PORT', 3000),
   databaseConfig,
+  migrationUrl,
   HOLD_TTL_SECONDS: intEnv('HOLD_TTL_SECONDS', 300),
   MAX_SEATS_PER_HOLD: intEnv('MAX_SEATS_PER_HOLD', 6),
   SEAT_ROWS: intEnv('SEAT_ROWS', 10),

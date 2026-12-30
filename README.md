@@ -29,6 +29,18 @@ Use Node.js 22 LTS, npm, and a running PostgreSQL server. Stop the old developme
 
 Open [localhost:3000](http://localhost:3000) and a second tab with [user2](http://localhost:3000/?user=user2). Each tab keeps its demo user in session storage. For hot reload run `npm run dev` with Express on port 3000 and Vite on port 5173.
 
+### Use Neon for PostgreSQL
+
+[neon.ts](neon.ts) is Neon CLI configuration. The app stays in JavaScript and uses the existing Express server and `pg` pool. PostgreSQL is the only Neon service this app needs. The web app still runs on your own Node host.
+
+On a new machine use [Neon CLI](https://neon.com/docs/cli/init) to link the intended project and branch. In an already linked checkout, run `neon env pull` to refresh the credentials. To apply configuration changes, review `neon config plan` and run `neon deploy`. Check the target branch before applying migrations. The generated `.neon` link and local credentials are gitignored.
+
+The server and database commands read the root `.env` if present, otherwise `.env.local`, matching the CLI's default destination. Keep the [pooled and direct URLs](https://neon.com/docs/connect/connection-pooling) for the same database together. The pooled `DATABASE_URL` handles app traffic, including transactions, and `npm run db:migrate` uses `DATABASE_URL_UNPOOLED` when supplied. If you override `DATABASE_URL` in the shell, pass both URLs there or migrations will use the shell's single URL.
+
+After linking, run `npm run db:migrate`, `npm run db:seed`, `npm run build` and `npm start`. Check `/api/health`, `/api/seats` and `/api/stats`. Keep `TEST_DATABASE_URL` pointed at a separate local database. Never use reset to verify a live database.
+
+If your system resolver refuses Neon DNS lookups, optionally set `NEON_DNS_SERVERS` in the local environment file to a comma-separated list of trusted DNS resolver IPs. This affects only IPv4 address resolution for PostgreSQL sockets to `*.neon.tech`. TLS still verifies the original hostname. Leave it unset on networks where DNS works. The periodic sweeper queries PostgreSQL even when nobody is using the UI, so stop local servers after testing to allow idle compute to suspend.
+
 ### What happens to the data
 
 - `npm run db:migrate` applies pending SQL files from [server/migrations](server/migrations) in filename order inside a transaction. Add new numbered files for future changes. The migration ledger records each applied filename.
@@ -41,6 +53,8 @@ Open [localhost:3000](http://localhost:3000) and a second tab with [user2](http:
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | Required | PostgreSQL connection URL for the app and database commands |
+| `DATABASE_URL_UNPOOLED` | Same as `DATABASE_URL` | Direct PostgreSQL connection for CLI migrations |
+| `NEON_DNS_SERVERS` | System resolver | Optional DNS override for Neon database hosts |
 | `TEST_DATABASE_URL` | Required for tests | Separate local database ending in `_test` |
 | `DATABASE_SSL_CA` | Node trust store | Optional file path to a provider's trusted PEM CA bundle |
 | `PORT` | 3000 | Express port |
@@ -218,7 +232,7 @@ The optional Bash walkthrough in `scripts/smoke.sh` writes bookings. It requires
 [render.yaml](render.yaml) defines a **single web instance**. It provisions no database. Use an existing managed PostgreSQL database dedicated to this demo.
 
 1. Obtain a PostgreSQL URL from the provider. Use a reachable endpoint with a hostname covered by the certificate, allow network access from your web service, and provide a role that can run the migrations and write the tables.
-2. Set `DATABASE_URL` as a secret on the web service. The [Render Blueprint](https://render.com/docs/blueprint-spec) uses `sync: false`. Enter the secret on initial creation or set it manually on an existing service. Leave `TEST_DATABASE_URL` unset in deployment.
+2. Set `DATABASE_URL` as a secret on the web service. The [Render Blueprint](https://render.com/docs/blueprint-spec) uses `sync: false`. Enter the secret on initial creation or set it manually on an existing service. For Neon, also set `DATABASE_URL_UNPOOLED` as a service secret for migrations. Leave `TEST_DATABASE_URL` unset in deployment.
 3. Remote connections use verified TLS by default. `sslmode=require`, `verify-ca` and `verify-full` use certificate and hostname verification. For a private CA, mount the provider's PEM bundle as a secret file and set `DATABASE_SSL_CA` to its path. Only loopback hosts default to unencrypted connections. Use `sslmode=verify-full` to enable TLS there. The [pg TLS options](https://node-postgres.com/features/ssl) are configured separately from the URL.
 4. The build runs `npm ci --include=dev && npm run build`. Startup runs `npm run db:migrate && npm start`, which also seeds missing seats. Verify `GET /api/health` reports 500 seats. The compatibility field `dbPath` contains only `"postgresql"`.
 

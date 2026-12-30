@@ -9,17 +9,26 @@ function safeInteger(value) {
   return number;
 }
 
-const pool = new Pool({
-  ...databaseConfig(process.env.DATABASE_URL),
-  types: {
-    getTypeParser(oid, format) {
-      if (oid === types.builtins.INT8 && format !== 'binary') return safeInteger;
-      return types.getTypeParser(oid, format);
+function createPool(url) {
+  const options = databaseConfig(url);
+  if (process.env.NEON_DNS_SERVERS && options.host.endsWith('.neon.tech')) {
+    const { neonStream } = require('./neonStream');
+    options.stream = neonStream(process.env.NEON_DNS_SERVERS);
+  }
+  const pool = new Pool({
+    ...options,
+    types: {
+      getTypeParser(oid, format) {
+        if (oid === types.builtins.INT8 && format !== 'binary') return safeInteger;
+        return types.getTypeParser(oid, format);
+      },
     },
-  },
-});
+  });
+  pool.on('error', (err) => console.error('Idle PostgreSQL connection error:', err.message));
+  return pool;
+}
 
-pool.on('error', (err) => console.error('Idle PostgreSQL connection error:', err.message));
+const pool = createPool(process.env.DATABASE_URL);
 
 async function nowMs(client) {
   const { rows } = await client.query(
@@ -28,8 +37,8 @@ async function nowMs(client) {
   return rows[0].ms;
 }
 
-async function transaction(work, { readOnly = false, reset = false } = {}) {
-  const client = await pool.connect();
+async function transaction(work, { readOnly = false, reset = false, connectionPool = pool } = {}) {
+  const client = await connectionPool.connect();
   let discard = false;
   try {
     if (readOnly) {
@@ -57,4 +66,4 @@ async function transaction(work, { readOnly = false, reset = false } = {}) {
   }
 }
 
-module.exports = { pool, transaction, nowMs };
+module.exports = { pool, createPool, transaction, nowMs };

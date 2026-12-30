@@ -1,8 +1,9 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { pool, transaction } = require('./db');
+const { migrationUrl } = require('./config');
+const { createPool, pool, transaction } = require('./db');
 
-async function migrate() {
+async function migrate(connectionPool = pool) {
   const directory = path.join(__dirname, 'migrations');
   const files = (await fs.readdir(directory)).filter((name) => /^\d+_.*\.sql$/.test(name)).sort();
   return transaction(async (client) => {
@@ -22,17 +23,19 @@ async function migrate() {
       await client.query('INSERT INTO schema_migrations (version) VALUES ($1)', [file]);
     }
     return pending;
-  });
+  }, { connectionPool });
 }
 
 if (require.main === module) {
-  migrate()
+  // Only the CLI uses the direct URL. Programmatic tests use their isolated pool.
+  const direct = createPool(migrationUrl);
+  migrate(direct)
     .then((files) => console.log('Migrations applied:', files.length ? files.join(', ') : 'none'))
     .catch((err) => {
       console.error('Migration failed:', err.message);
       process.exitCode = 1;
     })
-    .finally(() => pool.end());
+    .finally(() => direct.end());
 }
 
 module.exports = { migrate };
