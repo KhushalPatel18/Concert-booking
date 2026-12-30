@@ -15,8 +15,8 @@ function credentials(body, signup) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Enter a valid email address.');
   }
   if (typeof password !== 'string' || !password || password.length > 128 ||
-      (signup && [...password].length < 15)) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Use a password with 15 to 128 characters.');
+      (signup && [...password].length < 6)) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Use a password with 6 to 128 characters.');
   }
   if (signup && (!fullName || fullName.length > 100 || /[\x00-\x1f\x7f]/.test(fullName))) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Enter your full name (up to 100 characters).');

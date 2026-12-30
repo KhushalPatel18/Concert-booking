@@ -67,11 +67,11 @@ export default function AuthPage({ mode, csrfToken, returnTo, navigate, onLogin 
             <div className="password-field">
               <input id="password" name="password" type={visible ? 'text' : 'password'}
                 autoComplete={signup ? 'new-password' : 'current-password'}
-                minLength={signup ? 15 : 1} maxLength={128} required />
+                minLength={signup ? 6 : 1} maxLength={128} required />
               <button type="button" aria-label={visible ? 'Hide password' : 'Show password'}
                 onClick={() => setVisible(!visible)}>{visible ? 'Hide' : 'Show'}</button>
             </div>
-            {signup && <small>Use at least 15 characters. A passphrase works well.</small>}
+            {signup && <small>Use at least 6 characters.</small>}
             {error && <div className="auth-error" role="alert">{error}</div>}
             <button className="btn btn--primary btn--full auth-submit" disabled={pending}>
               {pending ? 'Please wait…' : signup ? 'Create account' : 'Log in'}
