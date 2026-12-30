@@ -1,11 +1,12 @@
 const crypto = require('crypto');
 const config = require('../config');
-const db = require('../db');
+const { pool } = require('../db');
 const { AppError } = require('../errors');
 const { getVersion } = require('./events');
 
-const listSeatsStmt = db.prepare(`
+const listSeatsSQL = `
   SELECT
+    floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS server_time,
     s.id,
     s.row_label,
     s.number,
@@ -18,17 +19,18 @@ const listSeatsStmt = db.prepare(`
   FROM seats s
   LEFT JOIN holds h ON h.id = s.hold_id
   ORDER BY s.row_label ASC, s.number ASC
-`);
+`;
 
 // Shared seat-map cache keyed by (version, nextExpiryAt).
 // Invariant: cache is never trusted past the earliest active hold's expires_at,
 // so expired holds immediately appear AVAILABLE without waiting for the sweeper.
 let sharedCache = null;
+let loading = null;
 
-function buildSharedCache(now) {
-  const currentVersion = getVersion();
-  const rows = listSeatsStmt.all();
-
+async function buildSharedCache(version) {
+  const startedAt = performance.now();
+  const { rows } = await pool.query(listSeatsSQL);
+  const now = rows[0]?.server_time ?? Date.now();
   let nextExpiryAt = Infinity;
   const baseSeats = rows.map((row) => {
     let status = 'AVAILABLE';
@@ -57,26 +59,36 @@ function buildSharedCache(now) {
     };
   });
 
-  sharedCache = {
-    version: currentVersion,
-    nextExpiryAt,
+  return {
+    version,
+    // Start the expiry budget before the query so latency can only shorten it.
+    validUntil: startedAt + (nextExpiryAt - now),
+    serverTime: now,
+    loadedAt: performance.now(),
     baseSeats,
     userProjections: new Map(),
   };
-
-  return sharedCache;
 }
 
-function getSharedCache(now) {
-  const currentVersion = getVersion();
-  if (
-    sharedCache !== null &&
-    sharedCache.version === currentVersion &&
-    now < sharedCache.nextExpiryAt
+async function getSharedCache() {
+  while (
+    !sharedCache ||
+    sharedCache.version !== getVersion() ||
+    performance.now() >= sharedCache.validUntil
   ) {
-    return sharedCache;
+    const version = getVersion();
+    if (loading?.version !== version) {
+      const promise = buildSharedCache(version).finally(() => {
+        if (loading?.version === version) loading = null;
+      });
+      loading = { version, promise };
+    }
+    const snapshot = await loading.promise;
+    // A commit during the asynchronous SELECT must not repopulate a stale map.
+    // Recheck the deadline too, in case this query spanned expiry.
+    if (version === getVersion()) sharedCache = snapshot;
   }
-  return buildSharedCache(now);
+  return sharedCache;
 }
 
 function getUserProjection(cache, userId) {
@@ -115,9 +127,9 @@ function getUserProjection(cache, userId) {
   return projection;
 }
 
-function listSeatsWithETag(userId = null) {
-  const now = Date.now();
-  const cache = getSharedCache(now);
+async function listSeatsWithETag(userId = null) {
+  const cache = await getSharedCache();
+  const now = cache.serverTime + Math.floor(performance.now() - cache.loadedAt);
   const { seats, etag } = getUserProjection(cache, userId);
   return {
     serverTime: now,
@@ -126,8 +138,8 @@ function listSeatsWithETag(userId = null) {
   };
 }
 
-function listSeats(userId = null) {
-  const { serverTime, seats } = listSeatsWithETag(userId);
+async function listSeats(userId = null) {
+  const { serverTime, seats } = await listSeatsWithETag(userId);
   return { serverTime, seats };
 }
 
@@ -135,7 +147,7 @@ function listSeats(userId = null) {
  * Finds the best group of N adjacent AVAILABLE seats in a single row,
  * preferring rows closest to the middle row and blocks closest to row centre.
  */
-function suggestSeats(rawCount) {
+async function suggestSeats(rawCount) {
   const parsed = Number(rawCount);
   if (
     rawCount === undefined ||
@@ -151,7 +163,7 @@ function suggestSeats(rawCount) {
     );
   }
 
-  const { seats } = listSeats(null);
+  const { seats } = await listSeats(null);
   const rowMap = new Map();
   for (const seat of seats) {
     let rowList = rowMap.get(seat.row);

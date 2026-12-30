@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_URL="${BASE_URL:-http://localhost:3000}"
+# This script creates real holds and bookings. Require an explicit local target.
+if [[ ! "${BASE_URL:-}" =~ ^http://(localhost|127\.0\.0\.1):[0-9]+$ ]]; then
+  echo 'Set BASE_URL to a local test server with a fresh isolated database.' >&2
+  exit 1
+fi
 
-echo "=== Phase 3 Smoke Test (assumes server running on $BASE_URL with HOLD_TTL_SECONDS=5 and fresh DB) ==="
+echo "=== PostgreSQL Smoke Test (assumes server running on $BASE_URL with HOLD_TTL_SECONDS=5 and fresh DB) ==="
 
 echo ""
 echo "1. GET /api/seats (expect 500 seats, all AVAILABLE)"

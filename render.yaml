@@ -3,15 +3,16 @@ services:
     name: concert-seat-booking
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npm run build
-    startCommand: npm start
+    numInstances: 1
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run db:migrate && npm start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
-        value: 20
-      - key: DB_PATH
-        value: /tmp/seats.db
+        value: "22"
+      - key: DATABASE_URL
+        sync: false
       - key: HOLD_TTL_SECONDS
-        value: 120
+        value: "120"
       - key: MAX_SEATS_PER_HOLD
-        value: 6
+        value: "6"

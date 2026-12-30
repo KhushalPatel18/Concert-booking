@@ -2,8 +2,9 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const config = require('./config');
-const db = require('./db');
-const { seedIfEmpty } = require('./seed');
+const { pool } = require('./db');
+const { seed } = require('./seed');
+const asyncRoute = require('./middleware/asyncRoute');
 const { formatError } = require('./errors');
 const seatsRouter = require('./routes/seats');
 const holdsRouter = require('./routes/holds');
@@ -22,9 +23,6 @@ const PORT = config.PORT;
 const clientDistDir = path.join(__dirname, '..', 'client', 'dist');
 const clientIndexHtml = path.join(clientDistDir, 'index.html');
 
-// Ensure the seats catalog is populated before accepting requests.
-seedIfEmpty(db);
-
 app.use(express.json());
 
 // Never cache dynamic API responses, track metrics, and apply rate limits.
@@ -36,17 +34,17 @@ app.use('/api', metricsMiddleware);
 app.use('/api', rateLimitMiddleware);
 
 // Liveness endpoint used by health checks and the client dev proxy smoke test.
-app.get('/api/health', (req, res) => {
-  const { count } = db.prepare('SELECT COUNT(*) AS count FROM seats').get();
+app.get('/api/health', asyncRoute(async (req, res) => {
+  const { rows: [{ count }] } = await pool.query('SELECT COUNT(*) AS count FROM seats');
   res.status(200).json({
     ok: true,
     service: 'seat-booking',
     time: new Date().toISOString(),
     seats: count,
-    dbPath: config.DB_PATH,
+    dbPath: 'postgresql',
     holdTtlSeconds: config.HOLD_TTL_SECONDS,
   });
-});
+}));
 
 app.use('/api/seats', seatsRouter);
 app.use('/api/holds', holdsRouter);
@@ -106,7 +104,7 @@ app.use((err, req, res, _next) => {
   }
 
   const status = err.status || err.statusCode || 500;
-  const code = err.code || (status >= 500 ? 'INTERNAL_ERROR' : 'VALIDATION_ERROR');
+  const code = status >= 500 ? 'INTERNAL_ERROR' : err.code || 'VALIDATION_ERROR';
   const message =
     status >= 500 ? 'An unexpected internal error occurred' : err.message || 'Request failed';
 
@@ -118,14 +116,16 @@ app.use((err, req, res, _next) => {
 });
 
 // Only bind a listening socket when executed directly; tests import `app` without listening.
-if (require.main === module) {
+async function start() {
+  await seed();
   if (!process.env.NODE_ENV) {
     process.env.NODE_ENV = 'production';
   }
   startSweeper();
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  const host = process.env.NODE_ENV === 'test' ? '127.0.0.1' : '0.0.0.0';
+  const server = app.listen(PORT, host, () => {
     console.log(
-      `Seat booking server listening on http://0.0.0.0:${PORT} (DB: ${config.DB_PATH}, HOLD_TTL_SECONDS=${config.HOLD_TTL_SECONDS}, MAX_SEATS_PER_HOLD=${config.MAX_SEATS_PER_HOLD})`
+      `Seat booking server listening on http://${host}:${PORT} (DB: PostgreSQL, HOLD_TTL_SECONDS=${config.HOLD_TTL_SECONDS}, MAX_SEATS_PER_HOLD=${config.MAX_SEATS_PER_HOLD})`
     );
     if (!hasClientBuild) {
       console.log('client/dist not found, run npm run build to serve the UI');
@@ -140,9 +140,9 @@ if (require.main === module) {
     stopSweeper();
     closeAllEvents();
 
-    server.close((err) => {
+    server.close(async (err) => {
       try {
-        db.close();
+        await pool.end();
       } catch (dbErr) {
         console.error('Error closing database:', dbErr);
       }
@@ -160,6 +160,14 @@ if (require.main === module) {
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+if (require.main === module) {
+  start().catch(async (err) => {
+    console.error('Startup failed (check DATABASE_URL and run npm run db:migrate):', err.message);
+    await pool.end();
+    process.exitCode = 1;
+  });
 }
 
 module.exports = app;

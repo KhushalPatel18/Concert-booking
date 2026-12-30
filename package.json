@@ -4,7 +4,7 @@
   "private": true,
   "description": "High-concurrency concert seat booking system",
   "engines": {
-    "node": ">=18"
+    "node": "22.x"
   },
   "workspaces": [
     "server",
@@ -18,12 +18,11 @@
     "start": "node server/index.js",
     "test": "npm run test:concurrency",
     "test:concurrency": "node scripts/concurrency-test.js",
+    "db:migrate": "node server/migrate.js",
+    "db:seed": "node server/seed.js",
     "db:reset": "node scripts/reset-db.js"
   },
   "devDependencies": {
     "concurrently": "^8.2.2"
-  },
-  "dependencies": {
-    "better-sqlite3": "^13.2.0"
   }
 }

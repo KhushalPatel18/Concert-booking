@@ -2,24 +2,20 @@ const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
-const os = require('os');
+const assert = require('node:assert/strict');
+const { createTestDatabase } = require('./test-database');
 const path = require('path');
 
-function loadBetterSqlite3() {
-  try {
-    return require('better-sqlite3');
-  } catch {
-    return require(path.join(__dirname, '..', 'server', 'node_modules', 'better-sqlite3'));
-  }
-}
-
-const Database = loadBetterSqlite3();
+const {
+  testPaymentHistory, testLockWaitExpiry, testPaymentRelease, testEventsAndReset,
+} = require('./postgres-tests');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const SERVER_ENTRY = path.join(ROOT_DIR, 'server', 'index.js');
 const REPORT_PATH = path.join(ROOT_DIR, 'docs', 'concurrency-test-output.txt');
 
-const HOLD_TTL_SECONDS = 2;
+// Leave headroom for the 200-way race and the 500-reader burst on slower hosts.
+const HOLD_TTL_SECONDS = 8;
 const USERS = ['user1', 'user2', 'user3', 'user4', 'user5'];
 
 // Seeded PRNG (mulberry32) so overlapping multi-seat hold tests are reproducible.
@@ -231,7 +227,7 @@ function createTestRunner() {
 
 /**
  * Test 1: 200 concurrent requests hold the SAME seat, exactly 1 wins.
- * Invariant: serializable IMMEDIATE write locking guarantees mutual exclusion on a single seat.
+ * Invariant: PostgreSQL row locking guarantees mutual exclusion on a single seat.
  */
 async function testSingleSeatContention(client, allSeats, check) {
   const targetSeat = allSeats[99].id; // 100th seat (B50)
@@ -403,30 +399,32 @@ async function testOverlappingMultiSeatHolds(client, allSeats, rng, check) {
  * Test 3: Expiry frees the seat immediately, expired pay returns 410, and sweeper cleans up.
  * Invariant: expiry is enforced against server time before and independently of the sweeper.
  */
-async function testExpiryAndSweeper(client, allSeats, state, check) {
+async function testExpiryAndSweeper(client, allSeats, state, check, pool) {
   const seat300 = allSeats[299].id; // 300th seat (F50)
   const seat301 = allSeats[300].id; // 301st seat (G1)
 
   const hold1 = await client.hold('user1', [seat300]);
   check(hold1.status === 201, `user1 hold on ${seat300} returns 201`, 201, hold1.status);
 
-  // Wait based on serverTime and expiresAt from the hold response (not a hard-coded sleep).
-  const waitMs = Math.max(0, hold1.body.expiresAt - hold1.body.serverTime + 300);
-  await sleep(waitMs);
-
-  // Immediately after expiry (before the 5s sweeper tick), seat must already be AVAILABLE.
-  const seatsAfterExpiry = await client.getSeats();
-  const s300 = seatsAfterExpiry.body.seats.find((s) => s.id === seat300);
-  check(
-    s300 && s300.status === 'AVAILABLE',
-    `expired seat ${seat300} immediately counts as AVAILABLE`,
-    'AVAILABLE',
-    s300?.status
-  );
-
-  // user2 can immediately re-hold seat 300.
-  const hold2 = await client.hold('user2', [seat300]);
-  check(hold2.status === 201, `user2 re-hold on ${seat300} returns 201`, 201, hold2.status);
+  // Force the sweeper to skip this hold, even if the test overlaps a tick.
+  const blocker = await pool.connect();
+  let hold2;
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT id FROM holds WHERE id = $1 FOR UPDATE', [hold1.body.holdId]);
+    const cached = (await client.getSeats()).body;
+    assert.equal(cached.seats.find((seat) => seat.id === seat300).status, 'HELD');
+    await sleep(hold1.body.expiresAt - cached.serverTime + 150);
+    const seatsAfterExpiry = await client.getSeats();
+    const s300 = seatsAfterExpiry.body.seats.find((s) => s.id === seat300);
+    check(s300?.status === 'AVAILABLE', 'expired seat available before sweep', 'AVAILABLE', s300?.status);
+    hold2 = await client.hold('user2', [seat300]);
+    check(hold2.status === 201, 'can re-hold before sweep', 201, hold2.status);
+    check((await client.getStats()).body.ok, 'stale hold membership is historical');
+  } finally {
+    await blocker.query('ROLLBACK');
+    blocker.release();
+  }
 
   // user1 paying the original expired hold returns 410 HOLD_EXPIRED.
   const expiredPay = await client.pay('user1', hold1.body.holdId);
@@ -472,6 +470,13 @@ async function testExpiryAndSweeper(client, allSeats, state, check) {
     statsAfterSweep.body.holds.expired
   );
 
+  const { rows: [swept] } = await pool.query(`
+    SELECT h.status AS hold_status, s.status AS seat_status FROM holds h
+    JOIN hold_seats hs ON hs.hold_id = h.id JOIN seats s ON s.id = hs.seat_id
+    WHERE h.id = $1
+  `, [hold3.body.holdId]);
+  check(swept.hold_status === 'EXPIRED' && swept.seat_status === 'AVAILABLE',
+    'sweeper physically cleared the expired seat', 'EXPIRED / AVAILABLE', swept);
   return 'expired immediate + 410 + sweeper verified';
 }
 
@@ -572,7 +577,25 @@ async function testParallelIdempotency(client, allSeats, state, check) {
     s402?.status
   );
 
-  return '20x hold + 20x pay = 1 booking, 422 on misuse';
+  const reordered = await client.hold('user1', [seat401, seat400], holdKey);
+  assert.deepEqual(reordered.body, holdResponses[0].body);
+  assert.equal(reordered.headers.get('idempotent-replay'), 'true');
+
+  // Two different payloads race to claim a previously unused key.
+  const sharedKey = crypto.randomUUID();
+  const competing = await Promise.all([
+    client.hold('user4', ['D1'], sharedKey),
+    client.hold('user4', ['D2'], sharedKey),
+  ]);
+  assert.deepEqual(competing.map((res) => res.status).sort(), [201, 422]);
+  const winner = competing.find((res) => res.status === 201);
+  const contenderSeats = (await client.getSeats('user4')).body.seats.filter(
+    (seat) => ['D1', 'D2'].includes(seat.id) && seat.status === 'HELD'
+  );
+  assert.deepEqual(contenderSeats.map((seat) => seat.id), winner.body.seatIds);
+  assert.equal((await client.cancel('user4', winner.body.holdId)).status, 200);
+
+  return '20x hold + 20x pay = 1 payment, 422 on reuse';
 }
 
 /**
@@ -671,10 +694,10 @@ async function testDoublePayAndOwnership(client, allSeats, state, check) {
 }
 
 /**
- * Test 6: Final integrity check against both /api/stats and direct SQLite inspection.
- * Invariant: server stats, test-side tally, and SQLite UNIQUE constraint all agree.
+ * Test 6: Final integrity check against both /api/stats and direct PostgreSQL inspection.
+ * Invariant: server stats, test-side tally, and PostgreSQL UNIQUE constraint all agree.
  */
-async function testFinalIntegrity(client, dbPath, state, check) {
+async function testFinalIntegrity(client, pool, state, check) {
   const statsRes = await client.getStats();
   check(statsRes.status === 200, 'GET /api/stats returns 200', 200, statsRes.status);
 
@@ -699,34 +722,17 @@ async function testFinalIntegrity(client, dbPath, state, check) {
     stats.bookings.count
   );
 
-  // Open SQLite DB read-only and verify there are no duplicate seat bookings and UNIQUE index exists.
-  const roDb = new Database(dbPath, { readonly: true });
-  try {
-    const duplicates = roDb
-      .prepare('SELECT seat_id, COUNT(*) AS c FROM bookings GROUP BY seat_id HAVING c > 1')
-      .all();
-    check(duplicates.length === 0, 'no seat has > 1 booking in SQLite', 0, duplicates);
-
-    const indexes = roDb.prepare('PRAGMA index_list(bookings)').all();
-    let hasUniqueSeatId = false;
-    for (const idx of indexes) {
-      if (idx.unique === 1) {
-        const cols = roDb.prepare(`PRAGMA index_info('${idx.name.replace(/'/g, "''")}')`).all();
-        if (cols.length === 1 && cols[0].name === 'seat_id') {
-          hasUniqueSeatId = true;
-          break;
-        }
-      }
-    }
-    check(
-      hasUniqueSeatId,
-      'UNIQUE constraint/index exists on bookings.seat_id',
-      true,
-      hasUniqueSeatId
-    );
-  } finally {
-    roDb.close();
-  }
+  const { rows: duplicates } = await pool.query(
+    'SELECT seat_id FROM bookings GROUP BY seat_id HAVING count(*) > 1'
+  );
+  check(duplicates.length === 0, 'no seat has > 1 booking in PostgreSQL', 0, duplicates);
+  const { rowCount } = await pool.query(`
+    SELECT 1 FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attname = 'seat_id'
+    WHERE c.conrelid = 'bookings'::regclass AND c.contype = 'u'
+      AND c.conkey = ARRAY[a.attnum]
+  `);
+  check(rowCount === 1, 'UNIQUE constraint exists on bookings.seat_id', 1, rowCount);
 
   return `${stats.bookings.count} bookings verified, 0 violations`;
 }
@@ -781,7 +787,7 @@ async function testSeatMapCacheAndETag(client, allSeats, check) {
   check(etags.size === 1 && etags.has(etag), 'all 500 parallel GETs share identical ETag', [etag], [...etags]);
   check(payloads.size === 1, 'all 500 parallel GETs return identical seats payload', 1, payloads.size);
 
-  // Wait past expiry (before sweeper tick) and verify cache invalidates immediately.
+  // Test 3 separately blocks the sweeper. Here check the cached ETag across expiry.
   const waitMs = Math.max(0, holdRes.body.expiresAt - holdRes.body.serverTime + 300);
   await sleep(waitMs);
 
@@ -813,11 +819,10 @@ async function main() {
   const seed = Number.parseInt(process.env.TEST_SEED || '', 10) || (Date.now() % 1000000);
   const rng = createRng(seed);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-booking-test-'));
-  const dbPath = path.join(tmpDir, 'seats.db');
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
 
+  const { pool, cleanup: cleanupDatabase } = await createTestDatabase();
   let child = null;
   let cleaningUp = false;
 
@@ -825,7 +830,7 @@ async function main() {
     if (cleaningUp) return;
     cleaningUp = true;
     await stopChild(child);
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await cleanupDatabase();
   }
 
   process.on('SIGINT', async () => {
@@ -836,13 +841,14 @@ async function main() {
   const runner = createTestRunner();
   let allPassed = false;
 
-  try {
+  async function startServer() {
     child = spawn(process.execPath, [SERVER_ENTRY], {
       cwd: ROOT_DIR,
       env: {
         ...process.env,
         PORT: String(port),
-        DB_PATH: dbPath,
+        NODE_ENV: 'test',
+        SWEEP_INTERVAL_SECONDS: '5',
         HOLD_TTL_SECONDS: String(HOLD_TTL_SECONDS),
         // Raise rate limits for the stress suite (200 parallel writes + 500 parallel reads).
         RATE_LIMIT_READ_MAX: '5000',
@@ -863,8 +869,18 @@ async function main() {
       }
     });
 
-    await waitForHealth(baseUrl, 10000);
+    const health = await waitForHealth(baseUrl, 15000);
+    assert.equal(health.dbPath, 'postgresql');
+    assert.equal(health.seats, 500);
+  }
 
+  async function restart() {
+    await stopChild(child);
+    await startServer();
+  }
+
+  try {
+    await startServer();
     const client = createClient(baseUrl);
     const initialSeatsRes = await client.getSeats();
     if (initialSeatsRes.status !== 200 || initialSeatsRes.body.seats.length !== 500) {
@@ -880,7 +896,7 @@ async function main() {
     const state = { soldSeatsCount: 0 };
     const results = [];
 
-    const totalTests = 7;
+    const totalTests = 11;
     results.push(
       await runner.runTest(1, totalTests, '200 concurrent holds on one seat', (check) =>
         testSingleSeatContention(client, allSeats, check)
@@ -893,7 +909,7 @@ async function main() {
     );
     results.push(
       await runner.runTest(3, totalTests, 'Expiry frees seat and 410 on pay', (check) =>
-        testExpiryAndSweeper(client, allSeats, state, check)
+        testExpiryAndSweeper(client, allSeats, state, check, pool)
       )
     );
     results.push(
@@ -908,12 +924,33 @@ async function main() {
     );
     results.push(
       await runner.runTest(6, totalTests, 'Final integrity check', (check) =>
-        testFinalIntegrity(client, dbPath, state, check)
+        testFinalIntegrity(client, pool, state, check)
       )
     );
     results.push(
       await runner.runTest(7, totalTests, '500 parallel GETs, ETag & cache expiry', (check) =>
         testSeatMapCacheAndETag(client, allSeats, check)
+      )
+    );
+
+    results.push(
+      await runner.runTest(8, totalTests, 'Payment, history & restart', () =>
+        testPaymentHistory(client, restart, HOLD_TTL_SECONDS)
+      )
+    );
+    results.push(
+      await runner.runTest(9, totalTests, 'Payment blocked past expiry', () =>
+        testLockWaitExpiry(client, pool)
+      )
+    );
+    results.push(
+      await runner.runTest(10, totalTests, 'Concurrent payment and release', () =>
+        testPaymentRelease(client)
+      )
+    );
+    results.push(
+      await runner.runTest(11, totalTests, 'Rollback, SSE, finder, metrics & reset', () =>
+        testEventsAndReset(client, pool)
       )
     );
 

@@ -10,18 +10,45 @@ function intEnv(name, defaultValue) {
   return Number.isNaN(parsed) ? defaultValue : parsed;
 }
 
-// Resolve the default DB path from the repository root so server/ and scripts/ always target the same file.
-const DEFAULT_DB_PATH = path.resolve(__dirname, '..', 'data', 'seats.db');
-const DB_PATH = process.env.DB_PATH || DEFAULT_DB_PATH;
+// npm workspace scripts can run from server/ or the repository root.
+const envPath = path.resolve(__dirname, '..', '.env');
+if (fs.existsSync(envPath)) process.loadEnvFile(envPath);
 
-// Ensure the database directory exists on startup (skip for SQLite in-memory databases).
-if (DB_PATH !== ':memory:') {
-  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+function databaseConfig(connectionString) {
+  if (!connectionString || !URL.canParse(connectionString)) {
+    throw new Error('Set DATABASE_URL to a PostgreSQL URL (see .env.example)');
+  }
+  const url = new URL(connectionString);
+  if (!['postgres:', 'postgresql:'].includes(url.protocol) || !url.hostname || url.pathname.length < 2) {
+    throw new Error('A PostgreSQL URL with a host and database name is required');
+  }
+
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const mode = url.searchParams.get('sslmode') || (local ? 'disable' : 'verify-full');
+  if (!['require', 'verify-ca', 'verify-full'].includes(mode) && !(local && mode === 'disable')) {
+    throw new Error('Use verified TLS for remote PostgreSQL connections');
+  }
+  // pg parses connection-string SSL parameters after the ssl object, overriding it.
+  // Pass discrete fields so the URL cannot silently weaken verification.
+  const ssl = mode === 'disable' ? false : { rejectUnauthorized: true };
+  if (ssl && process.env.DATABASE_SSL_CA) {
+    ssl.ca = fs.readFileSync(process.env.DATABASE_SSL_CA, 'utf8');
+  }
+  return {
+    host: url.hostname.replace(/^\[|\]$/g, ''),
+    port: Number(url.port || 5432),
+    database: decodeURIComponent(url.pathname.slice(1)),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    ssl,
+    enableChannelBinding: true,
+    connectionTimeoutMillis: 10000,
+  };
 }
 
 module.exports = {
   PORT: intEnv('PORT', 3000),
-  DB_PATH,
+  databaseConfig,
   HOLD_TTL_SECONDS: intEnv('HOLD_TTL_SECONDS', 300),
   MAX_SEATS_PER_HOLD: intEnv('MAX_SEATS_PER_HOLD', 6),
   SEAT_ROWS: intEnv('SEAT_ROWS', 10),

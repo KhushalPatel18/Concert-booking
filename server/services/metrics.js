@@ -1,18 +1,7 @@
-const db = require('../db');
 const { getClientCount } = require('./events');
-const { getStats } = require('./stats');
+const { readIntegrity } = require('./stats');
 
 const LATENCY_WINDOW_MS = 5 * 60 * 1000;
-
-const duplicateSeatBookingsStmt = db.prepare(`
-  SELECT COUNT(*) AS count
-  FROM (
-    SELECT seat_id
-    FROM bookings
-    GROUP BY seat_id
-    HAVING COUNT(*) > 1
-  )
-`);
 
 const state = {
   requests: {
@@ -86,14 +75,12 @@ function metricsMiddleware(req, res, next) {
   return next();
 }
 
-function getMetrics() {
+async function getMetrics() {
+  const { stats, oversell } = await readIntegrity();
   const now = Date.now();
-  const stats = getStats();
-  const duplicateRow = duplicateSeatBookingsStmt.get();
-  const oversell = duplicateRow ? duplicateRow.count : 0;
 
   return {
-    serverTime: now,
+    serverTime: stats.serverTime,
     requests: { ...state.requests },
     holds: {
       attempts: state.holdAttempts,

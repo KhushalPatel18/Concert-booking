@@ -2,7 +2,7 @@
 
 ## a) Overview
 
-This system manages ticket sales for a 500-seat concert venue (10 rows x 50 seats) under high concurrency. When a show goes on sale, users select seats and place a short-lived hold while completing payment, and unpaid holds automatically expire so seats return to sale. Every hold and payment executes atomically against the server clock and database constraints so a seat can never be sold twice. Idempotency keys ensure safe client retries without duplicate holds or charges.
+This system manages ticket sales for a 500-seat concert venue (10 rows x 50 seats) under high concurrency. When a show goes on sale, users select seats and place a short-lived hold while completing payment, and unpaid holds automatically expire so seats return to sale. Every hold and payment executes atomically against the PostgreSQL clock and database constraints so a seat can never be sold twice. Idempotency keys ensure safe client retries without duplicate holds or charges.
 
 ## b) Seat state machine
 
@@ -10,7 +10,7 @@ Each seat is in one of three states: `AVAILABLE`, `HELD`, or `SOLD`.
 
 - **`AVAILABLE -> HELD`**: A user creates a hold. Hold creation is atomic and all-or-nothing across every requested seat; if any seat is unavailable, no seats are held.
 - **`HELD -> SOLD`**: The hold owner completes payment before the hold expires. `SOLD` is terminal.
-- **`HELD -> AVAILABLE`**: The hold owner cancels the hold (`DELETE /api/holds/:id`) or the hold expires and is swept by a background job.
+- **`HELD -> AVAILABLE`**: The hold owner cancels the hold (`DELETE /api/holds/:id`) or the hold reaches its deadline. Cleanup may happen later.
 
 **Expiry rule:** A `HELD` seat whose hold has expired is treated as `AVAILABLE` immediately, even before the background sweeper runs. Expiry is always evaluated against server time, never client time.
 
@@ -25,7 +25,7 @@ stateDiagram-v2
 
 ## c) API list
 
-All endpoints accept and return JSON. User-scoped and mutating endpoints identify the caller with an `X-User-Id` header (`user1`..`user5`), and mutating requests accept (and require) an `Idempotency-Key` header.
+The API uses JSON except for the SSE stream. Hold creation, payment and cancellation require an `X-User-Id` header (`user1`..`user5`) and an `Idempotency-Key`. The demo reset has no authentication and clears persistent data.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -54,7 +54,10 @@ Liveness check for the API server.
   {
     "ok": true,
     "service": "seat-booking",
-    "time": "2026-12-09T07:25:05.000Z"
+    "time": "2026-12-09T07:25:05.000Z",
+    "seats": 500,
+    "dbPath": "postgresql",
+    "holdTtlSeconds": 300
   }
   ```
 - **Error codes**:
@@ -133,13 +136,11 @@ Atomically holds 1 to `MAX_SEATS_PER_HOLD` seats for the requesting user until `
 - **Success response (`201 Created`)**:
   ```json
   {
-    "hold": {
-      "id": "hold_abc123",
-      "userId": "user1",
-      "seatIds": ["A1", "A2"],
-      "status": "ACTIVE",
-      "expiresAt": "2026-12-09T07:27:05.000Z"
-    }
+    "holdId": "hold_abc123",
+    "seatIds": ["A1", "A2"],
+    "totalPaise": 1000000,
+    "expiresAt": 1765267500000,
+    "serverTime": 1765267200000
   }
   ```
 - **Error codes**:
@@ -160,21 +161,20 @@ Runs mock payment for an active hold owned by the caller and converts its seats 
 - **Headers**:
   - `X-User-Id`: required (`user1`..`user5`)
   - `Idempotency-Key`: required unique string for this operation
-- **Request body**: Optional payment payload (or empty `{}`), e.g.:
+- **Request body**: Use `{}` for success or the following payload to decline.
   ```json
   {
-    "simulateFailure": false
+    "simulate": "fail"
   }
   ```
 - **Success response (`200 OK`)**:
   ```json
   {
     "holdId": "hold_abc123",
-    "userId": "user1",
-    "bookings": [
-      { "id": "bkg_1", "seatId": "A1", "holdId": "hold_abc123", "userId": "user1" },
-      { "id": "bkg_2", "seatId": "A2", "holdId": "hold_abc123", "userId": "user1" }
-    ]
+    "bookingIds": ["bkg_1", "bkg_2"],
+    "seatIds": ["A1", "A2"],
+    "totalPaise": 1000000,
+    "paymentReference": "pay_..."
   }
   ```
 - **Error codes**:
@@ -202,7 +202,7 @@ Releases an active hold owned by the caller so its seats immediately return to `
 - **Success response (`200 OK`)**:
   ```json
   {
-    "released": true,
+    "status": "CANCELLED",
     "holdId": "hold_abc123"
   }
   ```
@@ -212,7 +212,6 @@ Releases an active hold owned by the caller so its seats immediately return to `
   - `403 NOT_HOLD_OWNER`
   - `404 NOT_FOUND` (hold `:id` does not exist)
   - `409 HOLD_ALREADY_PAID`
-  - `410 HOLD_EXPIRED`
   - `422 IDEMPOTENCY_KEY_REUSED`
   - `500 INTERNAL_ERROR`
 
@@ -309,24 +308,33 @@ All errors use the following JSON envelope:
 
 ## e) Idempotency rules
 
-Mutating endpoints (`POST /api/holds`, `POST /api/holds/:id/pay`, `DELETE /api/holds/:id`) require an `Idempotency-Key` header:
+- The primary key is `(user_id, key)`. A SHA-256 digest covers user, method, path and the canonical JSON payload. Object keys and seat IDs are sorted. A different target or payload on a used key returns `422 IDEMPOTENCY_KEY_REUSED`.
+- A transaction takes a PostgreSQL advisory lock derived from the user and key **before** lookup. Ordinary row locking cannot lock a key that has no row yet. A second request waits and then performs a fresh lookup at `READ COMMITTED`. A hash collision would serialize unrelated requests, which still look up distinct primary keys.
+- The handler stores its response in the same transaction as the booking changes. A retry receives the saved status and JSON with `Idempotent-Replay: true`. This includes deterministic business errors such as 402 and 409. Validation errors and unexpected failures roll back.
+- The local payment mock generates a reference or declines. Only a successful payment changes the hold to `PAID`. A real provider call must run outside the transaction and requires a separate intent and confirmation flow.
 
-1. **Same key + same request**: Returns the exact stored HTTP status and response body from the original execution—including stored failures (e.g., `409 SEAT_TAKEN` or `402 PAYMENT_FAILED`)—without re-running the mutation.
-2. **Same key + different request body (or target)**: Returns `422 Unprocessable Entity` with `IDEMPOTENCY_KEY_REUSED`.
-3. **Scope**: Keys are scoped per user (`X-User-Id`), HTTP method/path, and `Idempotency-Key` value, with a canonical hash of the request body stored alongside the response.
+## f) PostgreSQL data model
 
-## f) Planned data model
+[001_booking.sql](server/migrations/001_booking.sql) defines the five application tables. The migration runner tracks applied files in `schema_migrations`.
 
-The database layer (SQLite, implemented in a later phase) will use the following tables and configuration:
+| Table | Role and integrity rules |
+|---|---|
+| `seats` | Unique ID and row/number, positive price in paise, checked status, current hold foreign key and copied hold deadline. Only a held seat carries a deadline. Sold seats retain their hold ID. |
+| `holds` | User, total in paise, creation time, deadline, payment reference and checked status of ACTIVE, PAID, EXPIRED or RELEASED. The API calls a released hold CANCELLED. |
+| `hold_seats` | Historical membership with primary key `(hold_id, seat_id)` and foreign keys to both entities. Membership can outlive a hold. |
+| `bookings` | One row per paid seat, with purchase price, user and creation time. Foreign keys link the seat, hold and membership. `UNIQUE (seat_id)` rules out a second sale. |
+| `idempotency_keys` | User and key, request digest, original JSON response, HTTP status and creation time. |
 
-### Tables
-- **`seats`**: Catalog of all 500 seats (`id`, `row`, `number`).
-- **`holds`**: Hold records (`id`, `user_id`, `status`, `expires_at`, `created_at`, `updated_at`).
-- **`hold_seats`**: Join table linking a hold to its seats (`hold_id`, `seat_id`).
-- **`bookings`**: Confirmed seat purchases (`id`, `hold_id`, `seat_id`, `user_id`, `created_at`) with a **`UNIQUE(seat_id)`** constraint as a hard database guarantee against double-selling.
-- **`idempotency_keys`**: Stored request hashes and serialized HTTP responses (`user_id`, `idempotency_key`, `method`, `path`, `request_hash`, `status_code`, `response_body`, `created_at`).
+Indexes cover seat status, seat hold ID, hold status plus deadline and bookings by user. Prices and totals are PostgreSQL integers in paise. Domain timestamps are `BIGINT` epoch milliseconds. The pool converts 64-bit integer results, including counts and revenue, to JavaScript numbers after checking the safe integer range.
 
-### Configuration values
-- **`HOLD_TTL_SECONDS`**: Lifetime (in seconds) of a seat hold before it expires.
-- **`MAX_SEATS_PER_HOLD`**: Maximum number of seats a single hold request may reserve at once.
-- **`RATE_LIMIT_WINDOW_SECONDS` / `RATE_LIMIT_READ_MAX` / `RATE_LIMIT_WRITE_MAX`**: Sliding/fixed window rate-limit controls (`10s`, `120` reads, `20` writes per `userId + IP`).
+## g) Transaction order and expiry
+
+[server/db.js](server/db.js) checks out one [pg client per transaction](https://node-postgres.com/features/transactions), commits on success, rolls back exceptions and releases the connection in a finally block. Ordinary writes share a transaction advisory lock. The explicit demo reset takes it exclusively before clearing the five tables' mutable state.
+
+1. **Hold creation** locks only the requested seats in row and number order with `FOR UPDATE`. When a competing request commits first, the waiting transaction checks the updated rows. It rejects missing, sold or live-held seats before creating any hold. It then writes the hold, membership and matching seat deadlines together.
+2. **Payment and release** lock the hold first, check ownership and status, then lock membership seats in the same venue order. Payment samples `clock_timestamp()` after the wait, checks the deadline and current ownership, and commits the bookings, sold seats, payment reference and response together. A second payment sees PAID. Cancellation clears only seats still held by that hold.
+3. **Expiry** takes effect at `expires_at <= now`. Reclaiming one expired seat leaves its former hold's other seats alone. This avoids taking extra locks out of order. The sweeper locks expired holds with `SKIP LOCKED`, locks their current seats in venue order and clears only matching HELD rows. A stale payment, cancellation or sweep cannot release a replacement hold.
+4. **Reads** use a shared seat map with per-user projections. At load time the database supplies the clock. A monotonic timer bounds cache reuse by the first live deadline. Overlapping reads share a refresh, and an in-flight result is discarded if a commit changed the version. Stats and metrics use a read-only repeatable-read transaction and one clock sample for all checks. The integrity checks exclude expired memberships from live ownership.
+5. **Notifications** follow commit. The process advances its version and emits SSE for changes. Replays, failed transactions and declined payments do not publish events. The version, cache, SSE subscribers, rate limits and latency samples are process-local. Use one Express instance until distributed invalidation and delivery have been implemented and tested.
+
+See [PostgreSQL locking](https://www.postgresql.org/docs/current/explicit-locking.html) for row locks and advisory locks, and the [README](README.md) for local setup and deployment.
