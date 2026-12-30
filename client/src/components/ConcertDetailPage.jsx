@@ -16,15 +16,16 @@ import {
 import SeatGrid from './SeatGrid.jsx';
 import BookingPanel from './BookingPanel.jsx';
 import LiveStats from './LiveStats.jsx';
+import { Badge, EmptyState } from './ui.jsx';
 
 const MAX_SEATS_PER_HOLD = 6;
 
 const SHOW_STATUS_LABELS = {
-  ON_SALE: { text: 'On sale', className: 'badge--onsale' },
-  SOLD_OUT: { text: 'Sold out', className: 'badge--soldout' },
-  CANCELLED: { text: 'Cancelled', className: 'badge--cancelled' },
-  UPCOMING: { text: 'Opens soon', className: 'badge--low' },
-  CLOSED: { text: 'Booking closed', className: 'badge--muted' },
+  ON_SALE: { text: 'On sale', tone: 'success' },
+  SOLD_OUT: { text: 'Sold out', tone: 'danger' },
+  CANCELLED: { text: 'Cancelled', tone: 'danger' },
+  UPCOMING: { text: 'Opens soon', tone: 'warning' },
+  CLOSED: { text: 'Closed', tone: 'neutral' },
 };
 
 export default function ConcertDetailPage({
@@ -83,7 +84,6 @@ export default function ConcertDetailPage({
     return () => controller.abort();
   }, [loadConcert]);
 
-  // Restore guest seat selection when returning from login for the same show.
   useEffect(() => {
     if (
       !restoredRef.current &&
@@ -132,6 +132,8 @@ export default function ConcertDetailPage({
     };
   }, [seats]);
 
+  const currentStep = bookingReceipt ? 4 : activeHold ? 3 : selectedSeatIds.length > 0 ? 2 : 1;
+
   const selectedSet = useMemo(() => new Set(selectedSeatIds), [selectedSeatIds]);
 
   const myShowBookings = useMemo(() => {
@@ -164,10 +166,9 @@ export default function ConcertDetailPage({
     ) {
       return null;
     }
-    return `Suggested best ${suggestedSeatIds.length} adjacent seat(s): ${suggestedSeatIds.join(', ')}. Press Hold seats to lock them.`;
+    return `Suggested best ${suggestedSeatIds.length} adjacent seat(s): ${suggestedSeatIds.join(', ')}.`;
   }, [suggestedSeatIds, selectedSeatIds.length, selectedSet]);
 
-  // Prune locally selected seats if a live update marks them unavailable.
   useEffect(() => {
     if (selectedRef.current.length === 0 || seats.length === 0) return;
     const statusById = new Map(seats.map((s) => [s.id, s.status]));
@@ -204,7 +205,7 @@ export default function ConcertDetailPage({
       return;
     }
     if (current.length >= MAX_SEATS_PER_HOLD) {
-      showToast('error', `You can select at most ${MAX_SEATS_PER_HOLD} seats`);
+      showToast('error', `You can select at most ${MAX_SEATS_PER_HOLD} seats.`);
       return;
     }
     setSelectedSeatIds([...current, seatId]);
@@ -233,7 +234,7 @@ export default function ConcertDetailPage({
           setSelectedSeatIds((prev) => prev.filter((id) => !takenIds.has(id)));
         }
         setSuggestedSeatIds(null);
-        showToast('error', 'Sorry, someone just took one of those seats. Nothing was held.');
+        showToast('error', 'Someone just took one of those seats. Nothing was held.');
         await refetchNow();
         break;
       }
@@ -346,44 +347,74 @@ export default function ConcertDetailPage({
   }, [refetchNow, showToast]);
 
   if (isLoadingConcert && !concert) {
-    return <p className="grid-loading">Loading concert details…</p>;
+    return (
+      <div className="panel" style={{ padding: 28 }}>
+        <div className="skeleton skeleton-line skeleton-line--short" style={{ marginBottom: 14 }} />
+        <div className="skeleton skeleton-line skeleton-line--title" style={{ marginBottom: 10 }} />
+        <div className="skeleton skeleton-line skeleton-line--mid" />
+      </div>
+    );
   }
 
   if (concertError || !concert) {
     return (
-      <section className="panel empty-state">
-        <h2 className="panel__title">Concert unavailable</h2>
-        <p className="panel__empty">{concertError || 'We could not find this concert.'}</p>
-        <button type="button" className="btn btn--secondary btn--sm" onClick={onBackToConcerts}>
-          ← Back to concerts
-        </button>
-      </section>
+      <EmptyState
+        title="Concert unavailable"
+        message={concertError || 'We could not find this concert.'}
+        actionLabel="Back to events"
+        onAction={onBackToConcerts}
+      />
     );
   }
 
+  const steps = [
+    [1, 'Show'],
+    [2, 'Seats'],
+    [3, 'Checkout'],
+    [4, 'Confirmed'],
+  ];
+
   return (
-    <div className="detail-page">
-      <div className="detail-breadcrumb no-print">
-        <button type="button" className="link-button" onClick={onBackToConcerts}>
-          ← Back to concerts
+    <div>
+      <div className="detail-top no-print">
+        <button type="button" className="link-btn" onClick={onBackToConcerts}>
+          ← Back to events
         </button>
+        <div className="stepper" aria-label="Booking progress">
+          {steps.map(([num, label]) => (
+            <span
+              key={num}
+              className={`stepper__step ${
+                currentStep === num
+                  ? 'stepper__step--active'
+                  : currentStep > num
+                    ? 'stepper__step--done'
+                    : ''
+              }`}
+            >
+              {num}. {label}
+            </span>
+          ))}
+        </div>
       </div>
 
-      <section className="event-hero">
-        <img className="event-hero__poster" src={concert.posterUrl} alt={`${concert.title} poster`} />
-        <div className="event-hero__info">
+      <section className="event-banner">
+        <div className="event-banner__media">
+          <img src={concert.posterUrl} alt={`${concert.title} poster`} width="960" height="540" />
+        </div>
+        <div className="event-banner__body">
           <div className="concert-card__badges">
-            <span className="badge badge--genre">{concert.genre}</span>
+            <Badge tone="neutral">{concert.genre}</Badge>
             {concert.status === 'CANCELLED' ? (
-              <span className="badge badge--cancelled">Cancelled</span>
+              <Badge tone="danger">Cancelled</Badge>
             ) : (
-              <span className="badge badge--onsale">Published</span>
+              <Badge tone="success">On sale</Badge>
             )}
           </div>
-          <h2 className="event-hero__title">{concert.title}</h2>
-          <p className="event-hero__artist">{concert.artist}</p>
-          <p className="event-hero__description">{concert.description}</p>
-          <dl className="event-hero__meta">
+          <h1 className="event-banner__title">{concert.title}</h1>
+          <p className="event-banner__artist">{concert.artist}</p>
+          <p className="event-banner__desc">{concert.description}</p>
+          <dl className="event-banner__stats">
             <div>
               <dt>Price range</dt>
               <dd>{formatPriceRange(concert.priceRangePaise)}</dd>
@@ -396,15 +427,21 @@ export default function ConcertDetailPage({
         </div>
       </section>
 
-      <section className="shows-picker" aria-label="Select a show">
-        <h3 className="section-title">Select show</h3>
+      <section className="shows-section" aria-label="Select a show">
+        <div className="section-header" style={{ marginBottom: 12 }}>
+          <h2 className="section-heading" style={{ fontSize: '1.35rem' }}>Select show</h2>
+        </div>
+
         {concert.shows.length === 0 ? (
-          <p className="panel__empty">No active shows are scheduled for this concert.</p>
+          <p className="muted">No active shows are scheduled for this concert.</p>
         ) : (
           <div className="shows-grid">
             {concert.shows.map((show) => {
               const statusMeta = SHOW_STATUS_LABELS[show.displayStatus] || SHOW_STATUS_LABELS.CLOSED;
               const isActive = show.id === selectedShowId;
+              const pct = show.availability.total > 0
+                ? Math.round((show.availability.available / show.availability.total) * 100)
+                : 0;
               return (
                 <button
                   key={show.id}
@@ -415,21 +452,18 @@ export default function ConcertDetailPage({
                 >
                   <div className="show-card__top">
                     <strong>{show.label || 'Live Show'}</strong>
-                    <span className={`badge ${statusMeta.className}`}>{statusMeta.text}</span>
+                    <Badge tone={statusMeta.tone}>{statusMeta.text}</Badge>
                   </div>
-                  <div className="show-card__date">
-                    {formatShowDateTime(show.startsAt)}
+                  <div className="show-card__date">{formatShowDateTime(show.startsAt)}</div>
+                  <div className="show-card__sub">{formatUtcTimestamp(show.startsAt)}</div>
+                  <div className="show-card__venue">{show.venue.name}, {show.venue.city}</div>
+                  <div className="show-card__sub">{show.venue.address}</div>
+                  <div className="availability-bar" aria-hidden="true">
+                    <div className="availability-bar__fill" style={{ width: `${pct}%` }} />
                   </div>
-                  <div className="show-card__utc">
-                    {formatUtcTimestamp(show.startsAt)}
-                  </div>
-                  <div className="show-card__venue">
-                    {show.venue.name}, {show.venue.city}
-                  </div>
-                  <div className="show-card__address">{show.venue.address}</div>
                   <div className="show-card__bottom">
                     <span>{formatPriceRange(show.priceRangePaise)}</span>
-                    <span>
+                    <span className="muted">
                       {show.availability.available} / {show.availability.total} left
                     </span>
                   </div>
@@ -441,17 +475,15 @@ export default function ConcertDetailPage({
       </section>
 
       {seatsError ? (
-        <div className="toast toast--error" role="alert">
+        <div className="banner banner--error" role="alert">
           <span>{seatsError}</span>
-          <button type="button" className="btn btn--secondary btn--sm" onClick={refetchNow}>
-            Retry
-          </button>
+          <button type="button" className="btn btn--secondary btn--sm" onClick={refetchNow}>Retry</button>
         </div>
       ) : null}
 
       {selectedShowId ? (
         <>
-          <main className="layout">
+          <div className="booking-layout">
             <SeatGrid
               seats={seats}
               selectedSet={selectedSet}
@@ -486,7 +518,7 @@ export default function ConcertDetailPage({
               onResetReceipt={() => setBookingReceipt(null)}
               onOpenTickets={onOpenTickets}
             />
-          </main>
+          </div>
 
           <LiveStats
             showId={selectedShowId}

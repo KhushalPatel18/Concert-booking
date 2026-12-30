@@ -746,40 +746,56 @@ async function updatePricingTier(showId, tierId, body) {
       : tier.price_paise;
 
     if (pricePaise !== tier.price_paise) {
+      // Lock all seats in this tier in venue order so concurrent holds/releases cannot race the check.
+      // Lock order matches createHoldInTx (show -> seats) and never locks holds FOR UPDATE (no cycle).
+      const { rows: tierSeats } = await client.query(`
+        SELECT id, status, hold_expires_at
+        FROM seats
+        WHERE show_id = $1 AND tier_id = $2
+        ORDER BY row_label, number
+        FOR UPDATE
+      `, [showId, tierId]);
       const now = await nowMs(client);
-      const { rowCount: liveHolds } = await client.query(`
-        SELECT 1 FROM seats
-        WHERE show_id = $1 AND tier_id = $2 AND status = 'HELD' AND hold_expires_at > $3
-        LIMIT 1
-      `, [showId, tierId, now]);
-      if (liveHolds > 0) {
+      const hasLiveHold = tierSeats.some(
+        (seat) => seat.status === 'HELD' && seat.hold_expires_at > now
+      );
+      if (hasLiveHold) {
         throw new AppError(
           409,
           'ACTIVE_HOLDS_EXIST',
           'Cannot change tier price while seats in this tier have active customer holds.'
         );
       }
+
+      const { rows: [nextTier] } = await client.query(`
+        UPDATE pricing_tiers
+        SET name = $3, price_paise = $4, updated_at = now()
+        WHERE id = $1 AND show_id = $2
+        RETURNING id, show_id AS "showId", tier_key AS "key", name, price_paise AS "pricePaise",
+                  row_start AS "rowStart", row_end AS "rowEnd", sort_order AS "sortOrder"
+      `, [tierId, showId, name, pricePaise]);
+
+      // Apply the updated price to every eligible unsold seat, including expired (unswept) HELD seats.
+      // Paid SOLD seats and historical bookings retain their recorded purchase prices.
+      const res = await client.query(`
+        UPDATE seats
+        SET price = $3
+        WHERE show_id = $1
+          AND tier_id = $2
+          AND status <> 'SOLD'
+          AND (status IN ('AVAILABLE', 'BLOCKED') OR (status = 'HELD' AND hold_expires_at <= $4))
+      `, [showId, tierId, pricePaise, now]);
+      return { tier: nextTier, updatedSeats: res.rowCount };
     }
 
     const { rows: [nextTier] } = await client.query(`
       UPDATE pricing_tiers
-      SET name = $3, price_paise = $4, updated_at = now()
+      SET name = $3, updated_at = now()
       WHERE id = $1 AND show_id = $2
       RETURNING id, show_id AS "showId", tier_key AS "key", name, price_paise AS "pricePaise",
                 row_start AS "rowStart", row_end AS "rowEnd", sort_order AS "sortOrder"
-    `, [tierId, showId, name, pricePaise]);
-
-    let updatedSeats = 0;
-    if (pricePaise !== tier.price_paise) {
-      // Only update unsold, unheld seats so historical bookings and in-flight/expired holds keep exact recorded prices.
-      const res = await client.query(`
-        UPDATE seats SET price = $3
-        WHERE show_id = $1 AND tier_id = $2 AND status IN ('AVAILABLE', 'BLOCKED')
-      `, [showId, tierId, pricePaise]);
-      updatedSeats = res.rowCount;
-    }
-
-    return { tier: nextTier, updatedSeats };
+    `, [tierId, showId, name]);
+    return { tier: nextTier, updatedSeats: 0 };
   });
 
   bumpVersion(showId);

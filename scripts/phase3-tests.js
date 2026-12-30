@@ -324,12 +324,167 @@ async function testDiscoveryAndFilters(client) {
   assert.equal(search.body.concerts[0].slug, 'monsoon-ragas');
 
   assert.equal((await client.api('GET', '/api/concerts?date=not-a-date')).status, 400);
+  // Invalid calendar dates must return 400 (never PostgreSQL 500).
+  for (const badDate of ['2027-02-30', '2027-02-29', '1900-02-29', '2027-13-01', '2027-00-10', '2027-04-31', '2027-01-00']) {
+    const res = await client.api('GET', `/api/concerts?date=${badDate}`);
+    assert.equal(res.status, 400, `expected 400 for invalid date ${badDate}`);
+    assert.equal(res.body?.error?.code, 'VALIDATION_ERROR');
+  }
+  // Valid calendar dates including leap years must succeed with 200.
+  for (const goodDate of ['2024-02-29', '2028-02-29', '2000-02-29', '2027-12-31']) {
+    const res = await client.api('GET', `/api/concerts?date=${goodDate}`);
+    assert.equal(res.status, 200, `expected 200 for valid date ${goodDate}`);
+  }
 
   const scopedStats = await client.getStats(SHOW_A);
   assert.equal(scopedStats.status, 200);
   assert.equal(scopedStats.body.ok, true);
   assert.equal(scopedStats.body.seats.total, 160);
   return 'search, city/genre/date filters, scoped stats verified';
+}
+
+async function testStalePricingRegression(client, pool) {
+  const venueRes = await client.api('POST', '/api/admin/venues', {
+    user: client.admin,
+    body: { name: 'Pricing Regression Hall', city: 'Ahmedabad', address: '10 Riverfront Road' },
+  });
+  assert.equal(venueRes.status, 201);
+  const concertRes = await client.api('POST', '/api/admin/concerts', {
+    user: client.admin,
+    body: {
+      title: 'Pricing Check Live',
+      artist: 'Tempo Lab',
+      genre: 'Electronic',
+      description: 'Regression show for tier price propagation across expired holds.',
+      posterUrl: '/posters/aurora-pulse.svg',
+      featured: false,
+    },
+  });
+  assert.equal(concertRes.status, 201);
+  const eventId = concertRes.body.concert.id;
+  const startsAt = new Date(Date.now() + 20 * 24 * 3600 * 1000).toISOString();
+  const opensAt = new Date(Date.now() - 3600 * 1000).toISOString();
+  const showRes = await client.api('POST', '/api/admin/shows', {
+    user: client.admin,
+    body: {
+      eventId,
+      venueId: venueRes.body.venue.id,
+      label: 'Pricing Test Show',
+      startsAt,
+      bookingOpensAt: opensAt,
+      bookingClosesAt: startsAt,
+      status: 'ON_SALE',
+      seatRows: 2,
+      seatsPerRow: 4,
+      tiers: [{ key: 'premium', name: 'Premium', pricePaise: 500000, rowStart: 'A', rowEnd: 'B' }],
+    },
+  });
+  assert.equal(showRes.status, 201);
+  const showId = showRes.body.show.id;
+  const tierId = showRes.body.show.pricingTiers[0].id;
+  assert.equal((await client.api('PATCH', `/api/admin/concerts/${eventId}`, {
+    user: client.admin,
+    body: { status: 'PUBLISHED' },
+  })).status, 200);
+
+  const u1 = client.users[19];
+  const u2 = client.users[20];
+  const u3 = client.users[21];
+
+  // Confirm one seat as SOLD at the original price (500000) to verify history is preserved.
+  const soldHold = await client.holdInShow(u3, showId, ['B4']);
+  assert.equal(soldHold.status, 201);
+  assert.equal((await client.pay(u3, soldHold.body.holdId)).status, 200);
+
+  // Hold A1 at 500000; while active, changing tier price to 600000 must fail with 409.
+  const hold1 = await client.holdInShow(u1, showId, ['A1']);
+  assert.equal(hold1.status, 201);
+  assert.equal(hold1.body.totalPaise, 500000);
+  const blockedChange = await client.api('PATCH', `/api/admin/shows/${showId}/tiers/${tierId}`, {
+    user: client.admin,
+    body: { pricePaise: 600000 },
+  });
+  assert.equal(blockedChange.status, 409);
+
+  // Force the hold expired while blocking the sweeper so A1 remains HELD in the DB.
+  const blocker = await pool.connect();
+  let hold2;
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT id FROM holds WHERE id = $1 FOR UPDATE', [hold1.body.holdId]);
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, hold1.body.expiresAt - hold1.body.serverTime + 150)));
+
+    // Price update must succeed once expired AND update expired-but-unswept seat A1 immediately.
+    const priceRes = await client.api('PATCH', `/api/admin/shows/${showId}/tiers/${tierId}`, {
+      user: client.admin,
+      body: { pricePaise: 600000 },
+    });
+    assert.equal(priceRes.status, 200);
+    assert.equal(priceRes.body.updatedSeats, 7); // 8 seats minus 1 SOLD seat (B4)
+
+    const { rows: [seatA1] } = await pool.query(
+      'SELECT status, price FROM seats WHERE show_id = $1 AND id = $2',
+      [showId, 'A1']
+    );
+    assert.equal(seatA1.status, 'HELD');
+    assert.equal(seatA1.price, 600000);
+
+    // Seat view must expose 600000 for A1 even before cleanup.
+    const seatList = await client.getSeats(null, showId);
+    assert.equal(seatList.body.seats.find((s) => s.id === 'A1').pricePaise, 600000);
+
+    // Another customer holding A1 before the sweeper runs must be charged 600000 (not 500000).
+    hold2 = await client.holdInShow(u2, showId, ['A1']);
+    assert.equal(hold2.status, 201);
+    assert.equal(hold2.body.totalPaise, 600000);
+  } finally {
+    await blocker.query('ROLLBACK');
+    blocker.release();
+  }
+
+  // Late payment on hold1 must still return 410 and must not disturb hold2 or its 600000 price.
+  assert.equal((await client.pay(u1, hold1.body.holdId)).status, 410);
+  // Manual release of hold2 must return A1 as AVAILABLE at 600000.
+  assert.equal((await client.cancel(u2, hold2.body.holdId)).status, 200);
+  const { rows: [releasedA1] } = await pool.query(
+    'SELECT status, price FROM seats WHERE show_id = $1 AND id = $2',
+    [showId, 'A1']
+  );
+  assert.equal(releasedA1.status, 'AVAILABLE');
+  assert.equal(releasedA1.price, 600000);
+
+  // Verify sweeper reclamation also resyncs seats to the current tier price.
+  const hold3 = await client.holdInShow(u2, showId, ['A2']);
+  assert.equal(hold3.status, 201);
+  assert.equal(hold3.body.totalPaise, 600000);
+  await pool.query(
+    'UPDATE seats SET price = 450000 WHERE show_id = $1 AND id = $2',
+    [showId, 'A2']
+  );
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, hold3.body.expiresAt - hold3.body.serverTime + 150)));
+  const { sweepOnce } = require('../server/services/sweeper');
+  await sweepOnce();
+  const { rows: [sweptA2] } = await pool.query(
+    'SELECT status, price FROM seats WHERE show_id = $1 AND id = $2',
+    [showId, 'A2']
+  );
+  assert.equal(sweptA2.status, 'AVAILABLE');
+  assert.equal(sweptA2.price, 600000);
+
+  // Paid booking on B4 must keep its original historical price (500000).
+  const { rows: [soldBooking] } = await pool.query(
+    'SELECT price FROM bookings WHERE show_id = $1 AND seat_id = $2',
+    [showId, 'B4']
+  );
+  assert.equal(soldBooking.price, 500000);
+
+  // Archive test concert cleanly.
+  assert.equal((await client.api('PATCH', `/api/admin/concerts/${eventId}`, {
+    user: client.admin,
+    body: { status: 'ARCHIVED' },
+  })).status, 200);
+
+  return 'expired hold, manual release and sweeper all use 600000; paid booking kept at 500000';
 }
 
 const phase3Tests = [
@@ -339,6 +494,7 @@ const phase3Tests = [
   ['Admin CRUD, RBAC & unsafe change guards', testAdminCrudAndSafety],
   ['Show-specific SSE & cache isolation', testShowSseAndCacheIsolation],
   ['Discovery search, filters & show stats', testDiscoveryAndFilters],
+  ['Stale pricing across expired holds', testStalePricingRegression],
 ];
 
 module.exports = { phase3Tests };

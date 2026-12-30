@@ -1,18 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" role="img" aria-label="Velvet Riot concert artwork">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-label="Velvet Riot concert artwork">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#18181b"/>
-      <stop offset="60%" stop-color="#7f1d1d"/>
-      <stop offset="100%" stop-color="#be123c"/>
+      <stop offset="0%" stop-color="#0b0b0d"/>
+      <stop offset="56%" stop-color="#1d1316"/>
+      <stop offset="100%" stop-color="#3c161f"/>
     </linearGradient>
+    <radialGradient id="spot" cx="76%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#d9534f" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#0b0b0d" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" stitchTiles="stitch"/><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.035 0"/></filter>
   </defs>
-  <rect width="640" height="360" fill="url(#bg)"/>
-  <polygon points="390,360 520,25 640,360" fill="#fb7185" fill-opacity="0.16"/>
-  <polygon points="440,360 545,95 620,360" fill="#f43f5e" fill-opacity="0.18"/>
-  <path d="M350 220 L405 150 L440 245 L490 120 L545 235 L600 175 L640 215" fill="none" stroke="#fda4af" stroke-width="3" stroke-opacity="0.7"/>
-  <rect y="275" width="640" height="85" fill="#09090b" fill-opacity="0.65"/>
-  <text x="36" y="76" fill="#fda4af" font-family="system-ui, sans-serif" font-size="14" font-weight="700" letter-spacing="4">INDIE ROCK · TOUR</text>
-  <text x="36" y="150" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="44" font-weight="800">Velvet Riot</text>
-  <text x="36" y="188" fill="#ffe4e6" font-family="system-ui, sans-serif" font-size="20" font-weight="500">Static Harbour</text>
-  <text x="36" y="324" fill="#fb7185" font-family="system-ui, sans-serif" font-size="14" font-weight="600" letter-spacing="2">SIRI FORT AUDITORIUM · NEW DELHI</text>
+  <rect width="960" height="540" fill="url(#bg)"/>
+  <rect width="960" height="540" fill="url(#spot)"/>
+  <g fill="none" stroke="#f5f2eb" stroke-opacity="0.16" stroke-width="1.5">
+    <path d="M510 340 L570 210 L620 380 L690 140 L760 360 L820 240 L900 320"/>
+    <path d="M510 370 L570 250 L620 400 L690 185 L760 385 L820 275 L900 345" stroke="#e86a33" stroke-opacity="0.38"/>
+  </g>
+  <rect x="616" y="0" width="2" height="540" fill="#f5f2eb" fill-opacity="0.06"/>
+  <rect x="758" y="0" width="1" height="540" fill="#f5f2eb" fill-opacity="0.08"/>
+  <rect y="405" width="960" height="135" fill="#070709" fill-opacity="0.72"/>
+  <rect width="960" height="540" filter="url(#grain)"/>
+  <line x1="56" y1="78" x2="112" y2="78" stroke="#e86a33" stroke-width="2"/>
+  <text x="128" y="83" fill="#f5f2eb" fill-opacity="0.78" font-family="system-ui, sans-serif" font-size="13" font-weight="600" letter-spacing="4">INDIE ROCK · NEW DELHI</text>
+  <text x="56" y="182" fill="#f5f2eb" font-family="Georgia, serif" font-size="82" font-weight="400" letter-spacing="-1">Velvet Riot</text>
+  <text x="58" y="232" fill="#a1a1aa" font-family="system-ui, sans-serif" font-size="22" font-weight="400">Static Harbour — World Tour</text>
+  <text x="56" y="486" fill="#f5f2eb" fill-opacity="0.55" font-family="system-ui, sans-serif" font-size="13" font-weight="600" letter-spacing="3">SIRI FORT AUDITORIUM · ASIAN GAMES VILLAGE</text>
 </svg>

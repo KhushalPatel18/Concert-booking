@@ -6,6 +6,7 @@ import MyTickets from './components/MyTickets.jsx';
 import AdminDashboard from './components/AdminDashboard.jsx';
 import AccountMenu from './components/AccountMenu.jsx';
 import Toast from './components/Toast.jsx';
+import { BrandMark, Footer } from './components/ui.jsx';
 
 function parseRoute(route) {
   const [pathname, search = ''] = route.split('?');
@@ -58,8 +59,9 @@ export default function BookingApp({ session, route, navigate, initialSelection,
     if (user) loadBookings();
   }, [user?.id, parsed.view, loadBookings]);
 
-  const handleOpenConcert = useCallback((slug) => {
-    navigate(`/concerts/${encodeURIComponent(slug)}`);
+  const handleOpenConcert = useCallback((slug, showId = null) => {
+    const query = showId ? `?show=${encodeURIComponent(showId)}` : '';
+    navigate(`/concerts/${encodeURIComponent(slug)}${query}`);
   }, [navigate]);
 
   const handleSelectShowUrl = useCallback((slug, showId) => {
@@ -87,9 +89,9 @@ export default function BookingApp({ session, route, navigate, initialSelection,
   } else if (parsed.view === 'tickets') {
     if (!user) {
       content = (
-        <section className="panel empty-state">
-          <h2 className="panel__title">Sign in to view your tickets</h2>
-          <p className="panel__empty">Your confirmed bookings and digital tickets are private to your account.</p>
+        <section className="empty-state">
+          <h3>Sign in to view your tickets</h3>
+          <p>Your confirmed bookings and digital tickets are private to your account.</p>
           <button
             type="button"
             className="btn btn--primary btn--sm"
@@ -101,30 +103,28 @@ export default function BookingApp({ session, route, navigate, initialSelection,
       );
     } else {
       content = (
-        <main>
-          <MyTickets
-            bookings={myBookings}
-            isLoading={isLoadingBookings}
-            error={bookingsError}
-            activeUser={user.fullName}
-            onRefresh={loadBookings}
-            onBackToConcerts={() => navigate('/')}
-          />
-        </main>
+        <MyTickets
+          bookings={myBookings}
+          isLoading={isLoadingBookings}
+          error={bookingsError}
+          activeUser={user.fullName}
+          onRefresh={loadBookings}
+          onBackToConcerts={() => navigate('/')}
+        />
       );
     }
   } else if (parsed.view === 'admin') {
     if (!user || user.role !== 'admin') {
       content = (
-        <section className="panel empty-state">
-          <h2 className="panel__title">Administrator access required</h2>
-          <p className="panel__empty">
+        <section className="empty-state">
+          <h3>Administrator access required</h3>
+          <p>
             {user
               ? 'Your account does not have permission to view the admin dashboard.'
               : 'Log in with an administrator account to manage concerts, shows, and bookings.'}
           </p>
           <button type="button" className="btn btn--secondary btn--sm" onClick={() => navigate('/')}>
-            Back to concerts
+            Back to events
           </button>
         </section>
       );
@@ -136,72 +136,82 @@ export default function BookingApp({ session, route, navigate, initialSelection,
   }
 
   return (
-    <div className="app">
-      <header className="header no-print">
-        <div className="header__brand">
-          <button type="button" className="header__brand-link" onClick={() => navigate('/')}>
-            <h1 className="header__title">Concert Booking</h1>
+    <div className="app-shell">
+      <header className="site-header no-print">
+        <div className="site-header__inner">
+          <button type="button" className="brand-btn" onClick={() => navigate('/')}>
+            <BrandMark size={24} />
+            <span className="brand-wordmark">Encore</span>
           </button>
-          {parsed.view === 'concert' ? (
-            <span className={`status-pill ${isLive ? 'status-pill--live' : 'status-pill--offline'}`}>
-              <span className="status-pill__dot" aria-hidden="true" />
-              {isLive ? 'Live' : 'Reconnecting...'}
-            </span>
-          ) : null}
-        </div>
 
-        <nav className="nav-tabs" aria-label="Primary views">
-          <button
-            type="button"
-            className={`nav-tabs__btn ${parsed.view === 'discover' || parsed.view === 'concert' ? 'nav-tabs__btn--active' : ''}`}
-            onClick={() => navigate('/')}
-          >
-            Concerts
-          </button>
-          {user ? (
+          <nav className="site-nav" aria-label="Primary navigation">
             <button
               type="button"
-              className={`nav-tabs__btn ${parsed.view === 'tickets' ? 'nav-tabs__btn--active' : ''}`}
-              onClick={() => navigate('/tickets')}
+              className={`nav-link ${parsed.view === 'discover' || parsed.view === 'concert' ? 'nav-link--active' : ''}`}
+              onClick={() => navigate('/')}
             >
-              My tickets ({myBookings.length})
+              Events
             </button>
-          ) : null}
-          {user?.role === 'admin' ? (
-            <button
-              type="button"
-              className={`nav-tabs__btn ${parsed.view === 'admin' ? 'nav-tabs__btn--active' : ''}`}
-              onClick={() => navigate('/admin')}
-            >
-              Admin
-            </button>
-          ) : null}
-        </nav>
+            {user ? (
+              <button
+                type="button"
+                className={`nav-link ${parsed.view === 'tickets' ? 'nav-link--active' : ''}`}
+                onClick={() => navigate('/tickets')}
+              >
+                My Tickets ({myBookings.length})
+              </button>
+            ) : null}
+            {user?.role === 'admin' ? (
+              <button
+                type="button"
+                className={`nav-link ${parsed.view === 'admin' ? 'nav-link--active' : ''}`}
+                onClick={() => navigate('/admin')}
+              >
+                Admin
+              </button>
+            ) : null}
+          </nav>
 
-        <div className="header__user">
-          {user ? (
-            <AccountMenu
-              user={user}
-              onTickets={() => navigate('/tickets')}
-              onAdmin={() => navigate('/admin')}
-              disabled={false}
-              onLogout={onLogout}
-            />
-          ) : (
-            <>
-              <button className="btn btn--secondary" onClick={() => navigate('/login', { returnTo: route, showId: null, seatIds: [] })}>
-                Log in
-              </button>
-              <button className="btn btn--primary" onClick={() => navigate('/signup', { returnTo: route, showId: null, seatIds: [] })}>
-                Sign up
-              </button>
-            </>
-          )}
+          <div className="header-actions">
+            {parsed.view === 'concert' ? (
+              <span className={`status-pill ${isLive ? 'status-pill--live' : 'status-pill--offline'}`}>
+                <span className="status-pill__dot" aria-hidden="true" />
+                {isLive ? 'Live' : 'Syncing'}
+              </span>
+            ) : null}
+            {user ? (
+              <AccountMenu
+                user={user}
+                onTickets={() => navigate('/tickets')}
+                onAdmin={() => navigate('/admin')}
+                disabled={false}
+                onLogout={onLogout}
+              />
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => navigate('/login', { returnTo: route, showId: null, seatIds: [] })}
+                >
+                  Log in
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  onClick={() => navigate('/signup', { returnTo: route, showId: null, seatIds: [] })}
+                >
+                  Sign up
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
       <Toast key={toast?.id ?? 'none'} toast={toast} onDismiss={dismissToast} />
-      {content}
+      <main className="main-container">{content}</main>
+      <Footer onNavigate={(path) => navigate(path)} isSignedIn={Boolean(user)} />
     </div>
   );
 }

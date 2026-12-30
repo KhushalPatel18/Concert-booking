@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fetchConcerts } from '../api.js';
-import { formatPriceRange, formatShowDateShort } from '../format.js';
+import { formatPaiseWhole, formatShowDateShort } from '../format.js';
+import { Badge, EmptyState, SkeletonGrid } from './ui.jsx';
 
 const AVAILABILITY_META = {
-  AVAILABLE: { label: 'On sale', className: 'badge--onsale' },
-  LOW: { label: 'Few left', className: 'badge--low' },
-  SOLD_OUT: { label: 'Sold out', className: 'badge--soldout' },
-  CANCELLED: { label: 'Cancelled', className: 'badge--cancelled' },
-  UNAVAILABLE: { label: 'Unavailable', className: 'badge--muted' },
+  AVAILABLE: { label: 'On sale', tone: 'success' },
+  LOW: { label: 'Few left', tone: 'warning' },
+  SOLD_OUT: { label: 'Sold out', tone: 'danger' },
+  CANCELLED: { label: 'Cancelled', tone: 'danger' },
+  UNAVAILABLE: { label: 'Unavailable', tone: 'neutral' },
 };
 
 function ConcertCard({ concert, onOpen }) {
@@ -15,6 +16,7 @@ function ConcertCard({ concert, onOpen }) {
   const venueLabel = concert.nextVenue
     ? `${concert.nextVenue.name}, ${concert.nextVenue.city}`
     : concert.cities.join(', ') || 'Venue TBA';
+  const startPrice = concert.priceRangePaise?.min;
 
   return (
     <article className="concert-card">
@@ -24,47 +26,50 @@ function ConcertCard({ concert, onOpen }) {
         onClick={() => onOpen(concert.slug)}
         aria-label={`View ${concert.title}`}
       >
-        <img src={concert.posterUrl} alt={`${concert.title} poster`} loading="lazy" />
+        <img src={concert.posterUrl} alt={`${concert.title} poster`} width="960" height="540" loading="lazy" />
       </button>
+
       <div className="concert-card__body">
         <div className="concert-card__badges">
-          <span className="badge badge--genre">{concert.genre}</span>
-          <span className={`badge ${statusMeta.className}`}>{statusMeta.label}</span>
-          {concert.showCount > 1 ? (
-            <span className="badge badge--muted">{concert.showCount} shows</span>
-          ) : null}
+          <Badge tone="neutral">{concert.genre}</Badge>
+          <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+          {concert.showCount > 1 ? <Badge tone="info">{concert.showCount} shows</Badge> : null}
         </div>
+
         <h3 className="concert-card__title">
-          <button type="button" className="link-button" onClick={() => onOpen(concert.slug)}>
+          <button type="button" onClick={() => onOpen(concert.slug)}>
             {concert.title}
           </button>
         </h3>
         <p className="concert-card__artist">{concert.artist}</p>
-        <dl className="concert-card__meta">
+
+        <dl className="concert-card__info">
           <div>
             <dt>Venue</dt>
             <dd>{venueLabel}</dd>
           </div>
           <div>
-            <dt>Next date</dt>
+            <dt>Date</dt>
             <dd>{formatShowDateShort(concert.nextShowAt)}</dd>
           </div>
-          <div>
-            <dt>Price range</dt>
-            <dd>{formatPriceRange(concert.priceRangePaise)}</dd>
-          </div>
-          <div>
-            <dt>Seats left</dt>
-            <dd>{concert.availabilityLabel === 'CANCELLED' ? '—' : concert.totalAvailable}</dd>
-          </div>
         </dl>
-        <button
-          type="button"
-          className="btn btn--primary btn--full btn--sm"
-          onClick={() => onOpen(concert.slug)}
-        >
-          {concert.availabilityLabel === 'CANCELLED' ? 'View details' : 'Select show & seats'}
-        </button>
+
+        <div className="concert-card__footer">
+          <span className="concert-card__price">
+            {startPrice != null ? (
+              <>From <strong>{formatPaiseWhole(startPrice)}</strong></>
+            ) : (
+              'Pricing TBA'
+            )}
+          </span>
+          <button
+            type="button"
+            className="btn btn--secondary btn--sm"
+            onClick={() => onOpen(concert.slug)}
+          >
+            {concert.availabilityLabel === 'CANCELLED' ? 'Details' : 'Book'}
+          </button>
+        </div>
       </div>
     </article>
   );
@@ -112,8 +117,9 @@ export default function DiscoveryPage({ onOpenConcert }) {
   }, [query, city, genre, date, load]);
 
   const hasFilters = Boolean(query.trim() || city || genre || date);
-  const featured = !hasFilters ? concerts.filter((c) => c.featured && c.status === 'PUBLISHED') : [];
-  const upcoming = concerts;
+  const heroConcert = !hasFilters
+    ? concerts.find((c) => c.featured && c.status === 'PUBLISHED') || concerts[0]
+    : null;
 
   function clearFilters() {
     setQuery('');
@@ -123,63 +129,96 @@ export default function DiscoveryPage({ onOpenConcert }) {
   }
 
   return (
-    <div className="discovery">
-      <section className="discovery-hero" aria-label="Discover concerts">
-        <div>
-          <h2 className="discovery-hero__title">Discover live concerts</h2>
-          <p className="discovery-hero__subtitle">
-            Browse upcoming shows across cities, compare pricing tiers, and pick exact seats in real time.
-          </p>
-        </div>
+    <div>
+      {heroConcert ? (
+        <section className="hero" aria-label="Featured concert">
+          <img className="hero__img" src={heroConcert.posterUrl} alt="" width="960" height="540" />
+          <div className="hero__scrim" aria-hidden="true" />
+          <div className="hero__content">
+            <span className="hero__eyebrow">
+              Featured · {heroConcert.genre}
+            </span>
+            <h1 className="hero__title">{heroConcert.title}</h1>
+            <div className="hero__meta">
+              <span>{heroConcert.artist}</span>
+              {heroConcert.nextVenue ? (
+                <span>· {heroConcert.nextVenue.name}, {heroConcert.nextVenue.city}</span>
+              ) : null}
+              {heroConcert.nextShowAt ? (
+                <span>· {formatShowDateShort(heroConcert.nextShowAt)}</span>
+              ) : null}
+            </div>
+            <div className="hero__meta">
+              {heroConcert.priceRangePaise?.min != null ? (
+                <span>From {formatPaiseWhole(heroConcert.priceRangePaise.min)}</span>
+              ) : null}
+              {heroConcert.totalAvailable > 0 ? (
+                <span>· {heroConcert.totalAvailable} seats available</span>
+              ) : null}
+            </div>
+            <div className="hero__actions">
+              <button
+                type="button"
+                className="btn btn--primary btn--lg"
+                onClick={() => onOpenConcert(heroConcert.slug, heroConcert.shows?.[0]?.id)}
+              >
+                Reserve seats
+              </button>
+              <a href="#upcoming-events" className="btn btn--secondary btn--lg" style={{ textDecoration: 'none' }}>
+                Browse all events
+              </a>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
-        <form className="discovery-filters" onSubmit={(e) => e.preventDefault()} role="search">
-          <input
-            type="search"
-            className="field-input discovery-filters__search"
-            aria-label="Search concerts"
-            placeholder="Search concert, artist, city, or venue…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <select
-            className="field-input"
-            aria-label="Filter by city"
-            value={city}
-            onChange={(e) => setCity(e.target.value)}
-          >
-            <option value="">All cities</option>
-            {filterOptions.cities.map((c) => (
-              <option key={c} value={c}>{c}</option>
-            ))}
-          </select>
-          <select
-            className="field-input"
-            aria-label="Filter by genre"
-            value={genre}
-            onChange={(e) => setGenre(e.target.value)}
-          >
-            <option value="">All genres</option>
-            {filterOptions.genres.map((g) => (
-              <option key={g} value={g}>{g}</option>
-            ))}
-          </select>
-          <input
-            type="date"
-            className="field-input"
-            aria-label="Filter by date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-          />
-          {hasFilters ? (
-            <button type="button" className="btn btn--ghost btn--sm" onClick={clearFilters}>
-              Clear
-            </button>
-          ) : null}
-        </form>
-      </section>
+      <form className="filter-bar" onSubmit={(e) => e.preventDefault()} role="search" aria-label="Filter concerts">
+        <input
+          type="search"
+          className="field-input filter-bar__search"
+          aria-label="Search concerts"
+          placeholder="Search concert, artist, venue, or city…"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <select
+          className="field-input"
+          aria-label="Filter by city"
+          value={city}
+          onChange={(e) => setCity(e.target.value)}
+        >
+          <option value="">All cities</option>
+          {filterOptions.cities.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
+        </select>
+        <select
+          className="field-input"
+          aria-label="Filter by genre"
+          value={genre}
+          onChange={(e) => setGenre(e.target.value)}
+        >
+          <option value="">All genres</option>
+          {filterOptions.genres.map((g) => (
+            <option key={g} value={g}>{g}</option>
+          ))}
+        </select>
+        <input
+          type="date"
+          className="field-input"
+          aria-label="Filter by date"
+          value={date}
+          onChange={(e) => setDate(e.target.value)}
+        />
+        {hasFilters ? (
+          <button type="button" className="btn btn--ghost btn--sm" onClick={clearFilters}>
+            Clear
+          </button>
+        ) : null}
+      </form>
 
       {error ? (
-        <div className="toast toast--error" role="alert">
+        <div className="banner banner--error" role="alert">
           <span>{error}</span>
           <button
             type="button"
@@ -191,47 +230,31 @@ export default function DiscoveryPage({ onOpenConcert }) {
         </div>
       ) : null}
 
-      {isLoading && concerts.length === 0 ? (
-        <p className="grid-loading">Loading concerts…</p>
-      ) : concerts.length === 0 ? (
-        <div className="panel empty-state">
-          <h3 className="panel__subtitle">No concerts match your filters</h3>
-          <p className="panel__empty">Try clearing your search or selecting another city, genre, or date.</p>
-          {hasFilters ? (
-            <button type="button" className="btn btn--secondary btn--sm" onClick={clearFilters}>
-              Reset filters
-            </button>
-          ) : null}
+      <section id="upcoming-events" className="discovery-section" aria-labelledby="upcoming-heading">
+        <div className="section-header">
+          <h2 id="upcoming-heading" className="section-heading">
+            {hasFilters ? 'Matching events' : 'Upcoming concerts'}
+          </h2>
+          {!isLoading ? <span className="section-count">{concerts.length} event(s)</span> : null}
         </div>
-      ) : (
-        <>
-          {featured.length > 0 ? (
-            <section className="discovery-section" aria-labelledby="featured-heading">
-              <div className="discovery-section__header">
-                <h2 id="featured-heading" className="section-title">Featured concerts</h2>
-              </div>
-              <div className="concert-grid concert-grid--featured">
-                {featured.map((concert) => (
-                  <ConcertCard key={concert.id} concert={concert} onOpen={onOpenConcert} />
-                ))}
-              </div>
-            </section>
-          ) : null}
 
-          <section className="discovery-section" aria-labelledby="upcoming-heading">
-            <div className="discovery-section__header">
-              <h2 id="upcoming-heading" className="section-title">
-                {hasFilters ? `Matching concerts (${upcoming.length})` : `Upcoming concerts (${upcoming.length})`}
-              </h2>
-            </div>
-            <div className="concert-grid">
-              {upcoming.map((concert) => (
-                <ConcertCard key={concert.id} concert={concert} onOpen={onOpenConcert} />
-              ))}
-            </div>
-          </section>
-        </>
-      )}
+        {isLoading && concerts.length === 0 ? (
+          <SkeletonGrid count={6} />
+        ) : concerts.length === 0 ? (
+          <EmptyState
+            title="No concerts match your filters"
+            message="Try adjusting your search query or selecting a different city, genre, or date."
+            actionLabel={hasFilters ? 'Reset filters' : undefined}
+            onAction={hasFilters ? clearFilters : undefined}
+          />
+        ) : (
+          <div className="concert-grid">
+            {concerts.map((concert) => (
+              <ConcertCard key={concert.id} concert={concert} onOpen={onOpenConcert} />
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

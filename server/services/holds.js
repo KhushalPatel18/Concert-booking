@@ -122,11 +122,12 @@ async function createHoldInTx(client, userId, seatIds, showId = DEFAULT_SHOW_ID)
   }
 
   const { rows: seats } = await client.query(`
-    SELECT id, price, status, hold_expires_at
-    FROM seats
-    WHERE show_id = $1 AND id = ANY($2::text[])
-    ORDER BY row_label, number
-    FOR UPDATE
+    SELECT s.id, pt.price_paise AS price, s.status, s.hold_expires_at
+    FROM seats s
+    JOIN pricing_tiers pt ON pt.id = s.tier_id AND pt.show_id = s.show_id
+    WHERE s.show_id = $1 AND s.id = ANY($2::text[])
+    ORDER BY s.row_label, s.number
+    FOR UPDATE OF s
   `, [targetShowId, seatIds]);
   const byId = new Map(seats.map((seat) => [seat.id, seat]));
   const missing = seatIds.filter((id) => !byId.has(id));
@@ -178,8 +179,13 @@ async function createHoldInTx(client, userId, seatIds, showId = DEFAULT_SHOW_ID)
     SELECT $1, $2, unnest($3::text[])
   `, [holdId, targetShowId, seatIds]);
   await client.query(`
-    UPDATE seats SET status = 'HELD', hold_id = $1, hold_expires_at = $2
-    WHERE show_id = $3 AND id = ANY($4::text[])
+    UPDATE seats s
+    SET status = 'HELD', hold_id = $1, hold_expires_at = $2, price = pt.price_paise
+    FROM pricing_tiers pt
+    WHERE s.show_id = $3
+      AND s.id = ANY($4::text[])
+      AND pt.id = s.tier_id
+      AND pt.show_id = s.show_id
   `, [holdId, expiresAt, targetShowId, seatIds]);
 
   return {
@@ -232,11 +238,17 @@ async function lockOwnedHold(client, userId, holdId, cancelling = false) {
 }
 
 // Call only with the relevant hold and seat rows locked. A former member
-// may have been re-held or sold since expiry. Leave its new owner alone.
+// may have been re-held or sold since expiry. Leave its new owner alone, and
+// resync returned seats to their current pricing tier price.
 async function freeHeldSeats(client, holdIds) {
   await client.query(`
-    UPDATE seats SET status = 'AVAILABLE', hold_id = NULL, hold_expires_at = NULL
-    WHERE hold_id = ANY($1::text[]) AND status = 'HELD'
+    UPDATE seats s
+    SET status = 'AVAILABLE', hold_id = NULL, hold_expires_at = NULL, price = pt.price_paise
+    FROM pricing_tiers pt
+    WHERE s.hold_id = ANY($1::text[])
+      AND s.status = 'HELD'
+      AND pt.id = s.tier_id
+      AND pt.show_id = s.show_id
   `, [holdIds]);
 }
 

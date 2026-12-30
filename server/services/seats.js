@@ -25,6 +25,7 @@ const listSeatsSQL = `
     s.row_label,
     s.number,
     s.price,
+    pt.price_paise AS tier_price_paise,
     s.tier_id,
     pt.tier_key,
     pt.name AS tier_name,
@@ -104,7 +105,8 @@ async function buildSharedCache(showId, version) {
       id: row.id,
       row: row.row_label,
       number: row.number,
-      pricePaise: row.price,
+      // Always expose the current tier price for bookable seats (including expired unswept holds).
+      pricePaise: status === 'AVAILABLE' ? row.tier_price_paise : row.price,
       tierId: row.tier_id,
       tierKey: row.tier_key,
       tierName: row.tier_name,

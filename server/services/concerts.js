@@ -1,6 +1,27 @@
 const { pool } = require('../db');
 const { AppError } = require('../errors');
 
+function parseValidCalendarDate(raw) {
+  const trimmed = raw.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
 function computeShowBookability(row, nowMs, availableCount) {
   const opensMs = new Date(row.booking_opens_at).getTime();
   const closesMs = new Date(row.booking_closes_at).getTime();
@@ -102,10 +123,11 @@ async function listConcerts({ q, city, genre, date, featured } = {}) {
   }
 
   if (typeof date === 'string' && date.trim()) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'date filter must use YYYY-MM-DD format');
+    const validDate = parseValidCalendarDate(date);
+    if (!validDate) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Enter a valid calendar date in YYYY-MM-DD format.');
     }
-    params.push(date.trim());
+    params.push(validDate);
     conditions.push(`EXISTS (
       SELECT 1 FROM shows sd
       WHERE sd.event_id = e.id

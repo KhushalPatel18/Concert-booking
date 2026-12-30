@@ -213,21 +213,29 @@ async function archiveMigration(client, pool) {
     assert.match(rows[0].booking_reference, /^CB-LEGACY-/);
     assert.match(rows[0].ticket_code, /^TKT-LEGACY-/);
 
+    await db.query('SAVEPOINT sp_orphan_fk');
     await assert.rejects(db.query("UPDATE bookings SET user_id='unregistered'"), { code: '23503' });
+    await db.query('ROLLBACK TO SAVEPOINT sp_orphan_fk');
+    await db.query('RELEASE SAVEPOINT sp_orphan_fk');
 
-    // Verify independent A1 seat is allowed in a second show while cross-show linking fails.
+    // Verify independent A1 seat (and A2) are allowed in a second show while cross-show linking fails.
     await db.query(`
       INSERT INTO shows (id, event_id, venue_id, label, starts_at, booking_opens_at, booking_closes_at, status, seat_rows, seats_per_row)
       VALUES ('show_second', 'evt_aurora_pulse', 'venue_indira_dome', 'Night 2', now() + interval '20 days', now() - interval '1 day', now() + interval '20 days', 'ON_SALE', 2, 2);
       INSERT INTO pricing_tiers (id, show_id, tier_key, name, price_paise, row_start, row_end, sort_order)
       VALUES ('tier_second', 'show_second', 'premium', 'Premium', 400000, 'A', 'B', 1);
       INSERT INTO seats (show_id, id, row_label, number, price, tier_id)
-      VALUES ('show_second', 'A1', 'A', 1, 400000, 'tier_second');
+      VALUES ('show_second', 'A1', 'A', 1, 400000, 'tier_second'),
+             ('show_second', 'A2', 'A', 2, 400000, 'tier_second');
     `);
+    // Use A2 in show_second so we test the composite foreign key (23503) rather than PK uniqueness on ('paid', 'A1').
+    await db.query('SAVEPOINT sp_cross_show_fk');
     await assert.rejects(
-      db.query("INSERT INTO hold_seats (hold_id, show_id, seat_id) VALUES ('paid', 'show_second', 'A1')"),
+      db.query("INSERT INTO hold_seats (hold_id, show_id, seat_id) VALUES ('paid', 'show_second', 'A2')"),
       { code: '23503' }
     );
+    await db.query('ROLLBACK TO SAVEPOINT sp_cross_show_fk');
+    await db.query('RELEASE SAVEPOINT sp_cross_show_fk');
   } finally {
     await db.query('ROLLBACK');
     db.release();

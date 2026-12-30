@@ -153,12 +153,36 @@ app.use((err, req, res, _next) => {
   return res.status(status).json(formatError(code, message, err.details));
 });
 
-async function start() {
-  // Refuse to serve a partially migrated database missing Phase 2 or Phase 3 schema.
+async function verifySchema() {
   await pool.query('SELECT token_hash FROM sessions LIMIT 0');
+  await pool.query('SELECT id FROM events LIMIT 0');
+  await pool.query('SELECT id FROM venues LIMIT 0');
+  await pool.query('SELECT id FROM shows LIMIT 0');
+  await pool.query('SELECT id FROM pricing_tiers LIMIT 0');
   await pool.query('SELECT show_id, booking_reference FROM holds LIMIT 0');
   await pool.query('SELECT ticket_code FROM bookings LIMIT 0');
   await pool.query('SELECT tier_id FROM seats LIMIT 0');
+}
+
+function formatStartupError(err) {
+  if (err?.code === '42P01' || err?.code === '42703') {
+    return `Database schema is missing or outdated (${err.code}). Run "npm run db:migrate" before starting the server.`;
+  }
+  if (err?.code === '28P01') {
+    return 'PostgreSQL authentication failed. Verify the username and password in DATABASE_URL.';
+  }
+  if (['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EAI_AGAIN'].includes(err?.code)) {
+    return `Could not reach PostgreSQL (${err.code}). Confirm the database is running and DATABASE_URL is reachable.`;
+  }
+  if (/DATABASE_URL|PostgreSQL URL/i.test(err?.message || '')) {
+    return err.message;
+  }
+  return `Startup failed (${err?.code || err?.name || 'Error'}). Check DATABASE_URL and run "npm run db:migrate".`;
+}
+
+async function start() {
+  // Refuse to serve a partially migrated database missing Phase 2 or Phase 3 schema.
+  await verifySchema();
   await seed();
   startSweeper();
   const host = process.env.NODE_ENV === 'test' ? '127.0.0.1' : '0.0.0.0';
@@ -203,7 +227,7 @@ async function start() {
 
 if (require.main === module) {
   start().catch(async (err) => {
-    console.error('Startup failed (check DATABASE_URL and run npm run db:migrate):', err.message);
+    console.error(formatStartupError(err));
     await pool.end();
     process.exitCode = 1;
   });

@@ -22,6 +22,7 @@ import {
   fromDatetimeLocalToIso,
   toDatetimeLocalValue,
 } from '../format.js';
+import { Badge, ConfirmModal } from './ui.jsx';
 
 const EMPTY_CONCERT = {
   title: '',
@@ -76,6 +77,13 @@ function buildInitialTiers(seatRows, premium, standard, economy) {
   ];
 }
 
+function statusTone(status) {
+  if (status === 'PUBLISHED' || status === 'ON_SALE' || status === 'PAID') return 'success';
+  if (status === 'CANCELLED' || status === 'SOLD_OUT') return 'danger';
+  if (status === 'ACTIVE' || status === 'SCHEDULED') return 'warning';
+  return 'neutral';
+}
+
 export default function AdminDashboard({ session, showToast }) {
   const [tab, setTab] = useState('overview');
   const [overview, setOverview] = useState(null);
@@ -84,16 +92,14 @@ export default function AdminDashboard({ session, showToast }) {
   const [shows, setShows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [confirmState, setConfirmState] = useState(null);
 
-  // Concert form
   const [editingConcertId, setEditingConcertId] = useState(null);
   const [concertForm, setConcertForm] = useState(EMPTY_CONCERT);
 
-  // Venue form
   const [editingVenueId, setEditingVenueId] = useState(null);
   const [venueForm, setVenueForm] = useState(EMPTY_VENUE);
 
-  // Show form & inventory
   const [showForm, setShowForm] = useState(() => defaultShowForm([], []));
   const [selectedInvShowId, setSelectedInvShowId] = useState('');
   const [inventory, setInventory] = useState(null);
@@ -101,7 +107,6 @@ export default function AdminDashboard({ session, showToast }) {
   const [invTargetTierId, setInvTargetTierId] = useState('');
   const [tierDrafts, setTierDrafts] = useState({});
 
-  // Bookings list
   const [bookingFilters, setBookingFilters] = useState({ q: '', showId: '', status: 'PAID', page: 1 });
   const [bookingsData, setBookingsData] = useState({ items: [], total: 0, page: 1, pageSize: 20, totalPages: 1 });
 
@@ -125,7 +130,7 @@ export default function AdminDashboard({ session, showToast }) {
       }));
       setSelectedInvShowId((prev) => prev || s.shows?.[0]?.id || '');
     } catch (err) {
-      showToast('error', err?.message || 'Failed to load admin data');
+      showToast('error', err?.message || 'Failed to load admin data.');
     } finally {
       setLoading(false);
     }
@@ -144,7 +149,7 @@ export default function AdminDashboard({ session, showToast }) {
       }
       setTierDrafts(drafts);
     } catch (err) {
-      showToast('error', err?.message || 'Failed to load show inventory');
+      showToast('error', err?.message || 'Failed to load show inventory.');
     }
   }, [showToast]);
 
@@ -153,24 +158,16 @@ export default function AdminDashboard({ session, showToast }) {
       const data = await fetchAdminBookings({ ...filters, pageSize: 20 });
       setBookingsData(data);
     } catch (err) {
-      showToast('error', err?.message || 'Failed to load bookings');
+      showToast('error', err?.message || 'Failed to load bookings.');
     }
   }, [showToast]);
 
+  useEffect(() => { loadCore(); }, [loadCore]);
   useEffect(() => {
-    loadCore();
-  }, [loadCore]);
-
-  useEffect(() => {
-    if (tab === 'shows' && selectedInvShowId) {
-      loadInventory(selectedInvShowId);
-    }
+    if (tab === 'shows' && selectedInvShowId) loadInventory(selectedInvShowId);
   }, [tab, selectedInvShowId, loadInventory]);
-
   useEffect(() => {
-    if (tab === 'bookings') {
-      loadBookings(bookingFilters);
-    }
+    if (tab === 'bookings') loadBookings(bookingFilters);
   }, [tab, bookingFilters, loadBookings]);
 
   async function runAction(fn, successMsg) {
@@ -182,40 +179,70 @@ export default function AdminDashboard({ session, showToast }) {
       if (tab === 'shows' && selectedInvShowId) await loadInventory(selectedInvShowId);
       if (tab === 'bookings') await loadBookings(bookingFilters);
     } catch (err) {
-      showToast('error', err?.message || 'Operation failed');
+      showToast('error', err?.message || 'Operation failed.');
     } finally {
       setBusy(false);
+      setConfirmState(null);
     }
+  }
+
+  function requestConcertStatus(concert, status) {
+    if (['CANCELLED', 'ARCHIVED', 'DRAFT'].includes(status)) {
+      const verb = status === 'CANCELLED' ? 'Cancel' : status === 'ARCHIVED' ? 'Archive' : 'Unpublish';
+      setConfirmState({
+        title: `${verb} "${concert.title}"?`,
+        message:
+          status === 'DRAFT'
+            ? 'Customers will no longer see this concert during discovery. Existing confirmed bookings remain preserved.'
+            : 'Active holds will block this change. Existing confirmed bookings will be preserved and never deleted.',
+        confirmLabel: verb,
+        danger: status === 'CANCELLED',
+        onConfirm: () => runAction(
+          () => updateAdminConcert(session, concert.id, { status }),
+          `${concert.title} updated to ${status}.`
+        ),
+      });
+      return;
+    }
+    runAction(
+      () => updateAdminConcert(session, concert.id, { status }),
+      `${concert.title} published.`
+    );
+  }
+
+  function requestShowStatus(show, status) {
+    if (['CANCELLED', 'ARCHIVED'].includes(status)) {
+      const verb = status === 'CANCELLED' ? 'Cancel' : 'Archive';
+      setConfirmState({
+        title: `${verb} show "${show.label || show.id}"?`,
+        message: 'Changes are rejected if customers have active holds. Confirmed booking records remain preserved.',
+        confirmLabel: verb,
+        danger: status === 'CANCELLED',
+        onConfirm: () => runAction(
+          () => updateAdminShow(session, show.id, { status }),
+          `Show updated to ${status}.`
+        ),
+      });
+      return;
+    }
+    runAction(() => updateAdminShow(session, show.id, { status }), `Show updated to ${status}.`);
   }
 
   async function handleSaveConcert(e) {
     e.preventDefault();
     await runAction(async () => {
-      if (editingConcertId) {
-        await updateAdminConcert(session, editingConcertId, concertForm);
-      } else {
-        await createAdminConcert(session, concertForm);
-      }
+      if (editingConcertId) await updateAdminConcert(session, editingConcertId, concertForm);
+      else await createAdminConcert(session, concertForm);
       setEditingConcertId(null);
       setConcertForm(EMPTY_CONCERT);
-    }, editingConcertId ? 'Concert updated.' : 'Concert created as Draft.');
-  }
-
-  async function handleConcertStatus(concert, status) {
-    await runAction(
-      () => updateAdminConcert(session, concert.id, { status }),
-      `${concert.title} updated to ${status}.`
-    );
+    }, editingConcertId ? 'Concert updated.' : 'Concert created as draft.');
   }
 
   async function handleSaveVenue(e) {
     e.preventDefault();
     await runAction(async () => {
-      if (editingVenueId) {
-        await updateAdminVenue(session, editingVenueId, venueForm);
-      } else {
-        await createAdminVenue(session, venueForm);
-      }
+      if (editingVenueId) await updateAdminVenue(session, editingVenueId, venueForm);
+      else await createAdminVenue(session, venueForm);
       setEditingVenueId(null);
       setVenueForm(EMPTY_VENUE);
     }, editingVenueId ? 'Venue updated.' : 'Venue created.');
@@ -247,13 +274,6 @@ export default function AdminDashboard({ session, showToast }) {
     }, 'Show created with seat inventory.');
   }
 
-  async function handleShowStatus(show, status) {
-    await runAction(
-      () => updateAdminShow(session, show.id, { status }),
-      `Show updated to ${status}.`
-    );
-  }
-
   async function handleSaveTier(tierId) {
     const draft = tierDrafts[tierId];
     if (!draft || !selectedInvShowId) return;
@@ -262,7 +282,7 @@ export default function AdminDashboard({ session, showToast }) {
         name: draft.name,
         pricePaise: Number(draft.pricePaise),
       }),
-      'Pricing tier updated.'
+      'Pricing tier updated across eligible unsold seats.'
     );
   }
 
@@ -282,420 +302,279 @@ export default function AdminDashboard({ session, showToast }) {
     );
   }
 
+  const maxRevenue = Math.max(
+    1,
+    ...((overview?.perShow || []).map((row) => row.revenuePaise || 0))
+  );
+
   return (
-    <section className="admin-dashboard" aria-label="Admin dashboard">
-      <div className="admin-header">
-        <div>
-          <h2 className="panel__title">Admin Dashboard</h2>
-          <p className="active-user-label">Manage concerts, venues, schedules, pricing tiers, seat inventory, and bookings.</p>
+    <div className="admin-shell" aria-label="Admin dashboard">
+      <aside className="admin-sidebar" aria-label="Admin sections">
+        <div className="admin-sidebar__title">Admin Console</div>
+        {[
+          ['overview', 'Overview'],
+          ['concerts', 'Concerts'],
+          ['venues', 'Venues'],
+          ['shows', 'Shows & Inventory'],
+          ['bookings', 'Bookings'],
+        ].map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={`admin-nav-btn ${tab === key ? 'admin-nav-btn--active' : ''}`}
+            onClick={() => setTab(key)}
+          >
+            <span>{label}</span>
+          </button>
+        ))}
+      </aside>
+
+      <div className="admin-main">
+        <div className="admin-page-head">
+          <h1>Admin Dashboard</h1>
+          <span className="muted" style={{ fontSize: '0.84rem' }}>
+            Live PostgreSQL metrics · Simulated revenue only
+          </span>
         </div>
-        <div className="admin-tabs" role="tablist" aria-label="Admin sections">
-          {[
-            ['overview', 'Overview'],
-            ['concerts', 'Concerts'],
-            ['venues', 'Venues'],
-            ['shows', 'Shows & Inventory'],
-            ['bookings', 'Bookings'],
-          ].map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              role="tab"
-              aria-selected={tab === key}
-              className={`nav-tabs__btn ${tab === key ? 'nav-tabs__btn--active' : ''}`}
-              onClick={() => setTab(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
 
-      {loading && !overview ? <p className="grid-loading">Loading admin dashboard…</p> : null}
-
-      {tab === 'overview' && overview ? (
-        <div className="admin-section">
-          <div className="kpi-grid">
-            <div className="kpi-card">
-              <span className="kpi-card__label">Total concerts</span>
-              <strong className="kpi-card__value">{overview.totalConcerts}</strong>
-              <span className="kpi-card__hint">
-                {overview.publishedConcerts} published · {overview.draftConcerts} draft · {overview.cancelledConcerts} cancelled
-              </span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-card__label">Upcoming shows</span>
-              <strong className="kpi-card__value">{overview.upcomingShows}</strong>
-              <span className="kpi-card__hint">{overview.totalShows} total shows</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-card__label">Tickets sold</span>
-              <strong className="kpi-card__value">{overview.ticketsSold}</strong>
-              <span className="kpi-card__hint">{overview.heldSeats} currently held</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-card__label">Simulated revenue</span>
-              <strong className="kpi-card__value">{formatPaise(overview.simulatedRevenuePaise)}</strong>
-              <span className="kpi-card__hint">Demo / simulated payments only</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-card__label">Occupancy</span>
-              <strong className="kpi-card__value">{overview.occupancyPercent}%</strong>
-              <span className="kpi-card__hint">
-                {overview.availableSeats} avail · {overview.blockedSeats} blocked
-              </span>
-            </div>
-          </div>
-
+        {loading && !overview ? (
           <div className="panel">
-            <h3 className="panel__subtitle">Show performance &amp; availability</h3>
-            <div className="table-scroll">
-              <table className="admin-table">
-                <thead>
-                  <tr>
-                    <th>Concert</th>
-                    <th>Show / Date</th>
-                    <th>Venue</th>
-                    <th>Status</th>
-                    <th>Sold / Total</th>
-                    <th>Held</th>
-                    <th>Occupancy</th>
-                    <th>Sim. Revenue</th>
-                  </tr>
-                </thead>
-                <tbody>
+            <div className="skeleton skeleton-line skeleton-line--title" style={{ marginBottom: 10 }} />
+            <div className="skeleton skeleton-line skeleton-line--mid" />
+          </div>
+        ) : null}
+
+        {tab === 'overview' && overview ? (
+          <>
+            <div className="kpi-grid">
+              <div className="kpi-card">
+                <span className="kpi-card__label">Total concerts</span>
+                <strong className="kpi-card__value">{overview.totalConcerts}</strong>
+                <span className="kpi-card__hint">
+                  {overview.publishedConcerts} published · {overview.draftConcerts} draft
+                </span>
+              </div>
+              <div className="kpi-card">
+                <span className="kpi-card__label">Upcoming shows</span>
+                <strong className="kpi-card__value">{overview.upcomingShows}</strong>
+                <span className="kpi-card__hint">{overview.totalShows} total scheduled</span>
+              </div>
+              <div className="kpi-card">
+                <span className="kpi-card__label">Tickets sold</span>
+                <strong className="kpi-card__value">{overview.ticketsSold}</strong>
+                <span className="kpi-card__hint">{overview.heldSeats} currently held</span>
+              </div>
+              <div className="kpi-card">
+                <span className="kpi-card__label">Simulated revenue</span>
+                <strong className="kpi-card__value">{formatPaise(overview.simulatedRevenuePaise)}</strong>
+                <span className="kpi-card__hint">Demo checkout ledger</span>
+              </div>
+              <div className="kpi-card">
+                <span className="kpi-card__label">Occupancy</span>
+                <strong className="kpi-card__value">{overview.occupancyPercent}%</strong>
+                <span className="kpi-card__hint">
+                  {overview.availableSeats} avail · {overview.blockedSeats} blocked
+                </span>
+              </div>
+            </div>
+
+            <div className="admin-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+              <div className="panel">
+                <div className="panel__header">
+                  <h3 className="panel__subtitle">Show occupancy</h3>
+                </div>
+                <div className="chart-list">
                   {overview.perShow.map((row) => (
-                    <tr key={row.id}>
-                      <td>{row.eventTitle}</td>
-                      <td>
-                        <div>{row.label || 'Live Show'}</div>
-                        <small className="muted">{formatShowDateTime(row.startsAt)}</small>
-                      </td>
-                      <td>{row.venueName}, {row.venueCity}</td>
-                      <td><span className="badge badge--muted">{row.status}</span></td>
-                      <td>{row.sold} / {row.total}</td>
-                      <td>{row.held}</td>
-                      <td>{row.occupancyPercent}%</td>
-                      <td>{formatPaise(row.revenuePaise)}</td>
-                    </tr>
+                    <div key={`occ-${row.id}`} className="chart-row">
+                      <span className="chart-row__label" title={`${row.eventTitle} — ${row.label || ''}`}>
+                        {row.eventTitle}
+                      </span>
+                      <div className="chart-track">
+                        <div className="chart-fill" style={{ width: `${row.occupancyPercent}%` }} />
+                      </div>
+                      <span className="chart-row__val">{row.occupancyPercent}%</span>
+                    </div>
                   ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {tab === 'concerts' ? (
-        <div className="admin-grid">
-          <form className="panel admin-form" onSubmit={handleSaveConcert}>
-            <h3 className="panel__subtitle">{editingConcertId ? 'Edit concert' : 'Create concert'}</h3>
-            <label>Title
-              <input className="field-input" required maxLength={160}
-                value={concertForm.title}
-                onChange={(e) => setConcertForm({ ...concertForm, title: e.target.value })} />
-            </label>
-            <label>Artist
-              <input className="field-input" required maxLength={160}
-                value={concertForm.artist}
-                onChange={(e) => setConcertForm({ ...concertForm, artist: e.target.value })} />
-            </label>
-            <label>Genre
-              <input className="field-input" required maxLength={80}
-                value={concertForm.genre}
-                onChange={(e) => setConcertForm({ ...concertForm, genre: e.target.value })} />
-            </label>
-            <label>Description
-              <textarea className="field-input" rows={3} required maxLength={4000}
-                value={concertForm.description}
-                onChange={(e) => setConcertForm({ ...concertForm, description: e.target.value })} />
-            </label>
-            <label>Poster artwork
-              <select className="field-input"
-                value={concertForm.posterUrl}
-                onChange={(e) => setConcertForm({ ...concertForm, posterUrl: e.target.value })}>
-                {POSTER_PRESETS.map((p) => (
-                  <option key={p.url} value={p.url}>{p.label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="checkbox-row">
-              <input type="checkbox"
-                checked={concertForm.featured}
-                onChange={(e) => setConcertForm({ ...concertForm, featured: e.target.checked })} />
-              <span>Featured on homepage</span>
-            </label>
-            <div className="panel__actions">
-              <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>
-                {editingConcertId ? 'Save changes' : 'Create draft concert'}
-              </button>
-              {editingConcertId ? (
-                <button type="button" className="btn btn--ghost btn--sm"
-                  onClick={() => { setEditingConcertId(null); setConcertForm(EMPTY_CONCERT); }}>
-                  Cancel
-                </button>
-              ) : null}
-            </div>
-          </form>
-
-          <div className="panel">
-            <h3 className="panel__subtitle">All concerts ({concerts.length})</h3>
-            <div className="table-scroll">
-              <table className="admin-table">
-                <thead>
-                  <tr>
-                    <th>Concert</th>
-                    <th>Status</th>
-                    <th>Shows</th>
-                    <th>Sold</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {concerts.map((c) => (
-                    <tr key={c.id}>
-                      <td>
-                        <strong>{c.title}</strong>
-                        <div><small className="muted">{c.artist} · {c.genre}</small></div>
-                      </td>
-                      <td>
-                        <span className={`badge ${c.status === 'PUBLISHED' ? 'badge--onsale' : c.status === 'CANCELLED' ? 'badge--cancelled' : 'badge--muted'}`}>
-                          {c.status}
-                        </span>
-                      </td>
-                      <td>{c.showCount}</td>
-                      <td>{c.ticketsSold}</td>
-                      <td>
-                        <div className="action-row">
-                          <button type="button" className="btn btn--secondary btn--sm" disabled={busy}
-                            onClick={() => {
-                              setEditingConcertId(c.id);
-                              setConcertForm({
-                                title: c.title,
-                                artist: c.artist,
-                                genre: c.genre,
-                                description: c.description,
-                                posterUrl: c.posterUrl,
-                                featured: c.featured,
-                              });
-                            }}>
-                            Edit
-                          </button>
-                          {c.status !== 'PUBLISHED' && c.status !== 'ARCHIVED' ? (
-                            <button type="button" className="btn btn--primary btn--sm" disabled={busy}
-                              onClick={() => handleConcertStatus(c, 'PUBLISHED')}>
-                              Publish
-                            </button>
-                          ) : null}
-                          {c.status === 'PUBLISHED' ? (
-                            <button type="button" className="btn btn--ghost btn--sm" disabled={busy}
-                              onClick={() => handleConcertStatus(c, 'DRAFT')}>
-                              Unpublish
-                            </button>
-                          ) : null}
-                          {c.status !== 'CANCELLED' && c.status !== 'ARCHIVED' ? (
-                            <button type="button" className="btn btn--danger btn--sm" disabled={busy}
-                              onClick={() => handleConcertStatus(c, 'CANCELLED')}>
-                              Cancel
-                            </button>
-                          ) : null}
-                          {c.status !== 'ARCHIVED' ? (
-                            <button type="button" className="btn btn--ghost btn--sm" disabled={busy}
-                              onClick={() => handleConcertStatus(c, 'ARCHIVED')}>
-                              Archive
-                            </button>
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {tab === 'venues' ? (
-        <div className="admin-grid">
-          <form className="panel admin-form" onSubmit={handleSaveVenue}>
-            <h3 className="panel__subtitle">{editingVenueId ? 'Edit venue' : 'Add venue'}</h3>
-            <label>Venue name
-              <input className="field-input" required maxLength={150}
-                value={venueForm.name}
-                onChange={(e) => setVenueForm({ ...venueForm, name: e.target.value })} />
-            </label>
-            <label>City
-              <input className="field-input" required maxLength={100}
-                value={venueForm.city}
-                onChange={(e) => setVenueForm({ ...venueForm, city: e.target.value })} />
-            </label>
-            <label>Address
-              <textarea className="field-input" rows={2} required maxLength={300}
-                value={venueForm.address}
-                onChange={(e) => setVenueForm({ ...venueForm, address: e.target.value })} />
-            </label>
-            <div className="panel__actions">
-              <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>
-                {editingVenueId ? 'Save venue' : 'Create venue'}
-              </button>
-              {editingVenueId ? (
-                <button type="button" className="btn btn--ghost btn--sm"
-                  onClick={() => { setEditingVenueId(null); setVenueForm(EMPTY_VENUE); }}>
-                  Cancel
-                </button>
-              ) : null}
-            </div>
-          </form>
-
-          <div className="panel">
-            <h3 className="panel__subtitle">Venues ({venues.length})</h3>
-            <div className="table-scroll">
-              <table className="admin-table">
-                <thead>
-                  <tr>
-                    <th>Venue</th>
-                    <th>City</th>
-                    <th>Address</th>
-                    <th>Shows</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {venues.map((v) => (
-                    <tr key={v.id}>
-                      <td>{v.name}</td>
-                      <td>{v.city}</td>
-                      <td>{v.address}</td>
-                      <td>{v.showCount}</td>
-                      <td>
-                        <button type="button" className="btn btn--secondary btn--sm" disabled={busy}
-                          onClick={() => {
-                            setEditingVenueId(v.id);
-                            setVenueForm({ name: v.name, city: v.city, address: v.address });
-                          }}>
-                          Edit
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {tab === 'shows' ? (
-        <div className="admin-section">
-          <div className="admin-grid">
-            <form className="panel admin-form" onSubmit={handleCreateShow}>
-              <h3 className="panel__subtitle">Schedule new show</h3>
-              <label>Concert
-                <select className="field-input" required value={showForm.eventId}
-                  onChange={(e) => setShowForm({ ...showForm, eventId: e.target.value })}>
-                  {concerts.map((c) => (
-                    <option key={c.id} value={c.id}>{c.title} ({c.status})</option>
-                  ))}
-                </select>
-              </label>
-              <label>Venue
-                <select className="field-input" required value={showForm.venueId}
-                  onChange={(e) => setShowForm({ ...showForm, venueId: e.target.value })}>
-                  {venues.map((v) => (
-                    <option key={v.id} value={v.id}>{v.name} — {v.city}</option>
-                  ))}
-                </select>
-              </label>
-              <label>Show label
-                <input className="field-input" maxLength={120} value={showForm.label}
-                  onChange={(e) => setShowForm({ ...showForm, label: e.target.value })} />
-              </label>
-              <label>Starts at (local time)
-                <input type="datetime-local" className="field-input" required value={showForm.startsAt}
-                  onChange={(e) => setShowForm({ ...showForm, startsAt: e.target.value })} />
-              </label>
-              <div className="form-row-2">
-                <label>Booking opens
-                  <input type="datetime-local" className="field-input" required value={showForm.bookingOpensAt}
-                    onChange={(e) => setShowForm({ ...showForm, bookingOpensAt: e.target.value })} />
-                </label>
-                <label>Booking closes
-                  <input type="datetime-local" className="field-input" required value={showForm.bookingClosesAt}
-                    onChange={(e) => setShowForm({ ...showForm, bookingClosesAt: e.target.value })} />
-                </label>
+                </div>
               </div>
-              <div className="form-row-2">
-                <label>Rows (1–26)
-                  <input type="number" className="field-input" min={1} max={26} required value={showForm.seatRows}
-                    onChange={(e) => setShowForm({ ...showForm, seatRows: e.target.value })} />
-                </label>
-                <label>Seats/row (1–100)
-                  <input type="number" className="field-input" min={1} max={100} required value={showForm.seatsPerRow}
-                    onChange={(e) => setShowForm({ ...showForm, seatsPerRow: e.target.value })} />
-                </label>
+
+              <div className="panel">
+                <div className="panel__header">
+                  <h3 className="panel__subtitle">Simulated revenue by show</h3>
+                </div>
+                <div className="chart-list">
+                  {overview.perShow.map((row) => (
+                    <div key={`rev-${row.id}`} className="chart-row">
+                      <span className="chart-row__label" title={`${row.eventTitle} — ${row.label || ''}`}>
+                        {row.eventTitle}
+                      </span>
+                      <div className="chart-track">
+                        <div
+                          className="chart-fill chart-fill--muted"
+                          style={{ width: `${Math.round(((row.revenuePaise || 0) / maxRevenue) * 100)}%` }}
+                        />
+                      </div>
+                      <span className="chart-row__val">{formatPaise(row.revenuePaise)}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <div className="form-row-3">
-                <label>Premium (paise)
-                  <input type="number" className="field-input" min={100} step={100} required value={showForm.premiumPricePaise}
-                    onChange={(e) => setShowForm({ ...showForm, premiumPricePaise: e.target.value })} />
-                </label>
-                <label>Standard (paise)
-                  <input type="number" className="field-input" min={100} step={100} required value={showForm.standardPricePaise}
-                    onChange={(e) => setShowForm({ ...showForm, standardPricePaise: e.target.value })} />
-                </label>
-                <label>Economy (paise)
-                  <input type="number" className="field-input" min={100} step={100} required value={showForm.economyPricePaise}
-                    onChange={(e) => setShowForm({ ...showForm, economyPricePaise: e.target.value })} />
-                </label>
-              </div>
-              <button type="submit" className="btn btn--primary btn--sm" disabled={busy || concerts.length === 0 || venues.length === 0}>
-                Create show &amp; generate seats
-              </button>
-            </form>
+            </div>
 
             <div className="panel">
-              <h3 className="panel__subtitle">All shows ({shows.length})</h3>
+              <h3 className="panel__subtitle">Show performance</h3>
               <div className="table-scroll">
                 <table className="admin-table">
                   <thead>
                     <tr>
-                      <th>Concert / Show</th>
-                      <th>Date / Venue</th>
+                      <th>Concert</th>
+                      <th>Show / Date</th>
+                      <th>Venue</th>
                       <th>Status</th>
-                      <th>Avail</th>
+                      <th>Sold / Total</th>
+                      <th>Held</th>
+                      <th>Occupancy</th>
+                      <th>Sim. Revenue</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {overview.perShow.map((row) => (
+                      <tr key={row.id}>
+                        <td>{row.eventTitle}</td>
+                        <td>
+                          <div>{row.label || 'Live Show'}</div>
+                          <small className="muted">{formatShowDateTime(row.startsAt)}</small>
+                        </td>
+                        <td>{row.venueName}, {row.venueCity}</td>
+                        <td><Badge tone={statusTone(row.status)}>{row.status}</Badge></td>
+                        <td>{row.sold} / {row.total}</td>
+                        <td>{row.held}</td>
+                        <td>{row.occupancyPercent}%</td>
+                        <td>{formatPaise(row.revenuePaise)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        ) : null}
+
+        {tab === 'concerts' ? (
+          <div className="admin-grid">
+            <form className="panel admin-form" onSubmit={handleSaveConcert}>
+              <h3 className="panel__subtitle">{editingConcertId ? 'Edit concert' : 'Create concert'}</h3>
+              <label className="field-label">Title
+                <input className="field-input" required maxLength={160}
+                  value={concertForm.title}
+                  onChange={(e) => setConcertForm({ ...concertForm, title: e.target.value })} />
+              </label>
+              <label className="field-label">Artist
+                <input className="field-input" required maxLength={160}
+                  value={concertForm.artist}
+                  onChange={(e) => setConcertForm({ ...concertForm, artist: e.target.value })} />
+              </label>
+              <label className="field-label">Genre
+                <input className="field-input" required maxLength={80}
+                  value={concertForm.genre}
+                  onChange={(e) => setConcertForm({ ...concertForm, genre: e.target.value })} />
+              </label>
+              <label className="field-label">Description
+                <textarea className="field-input" rows={3} required maxLength={4000}
+                  value={concertForm.description}
+                  onChange={(e) => setConcertForm({ ...concertForm, description: e.target.value })} />
+              </label>
+              <label className="field-label">Poster artwork
+                <select className="field-input"
+                  value={concertForm.posterUrl}
+                  onChange={(e) => setConcertForm({ ...concertForm, posterUrl: e.target.value })}>
+                  {POSTER_PRESETS.map((p) => (
+                    <option key={p.url} value={p.url}>{p.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="checkbox-row">
+                <input type="checkbox"
+                  checked={concertForm.featured}
+                  onChange={(e) => setConcertForm({ ...concertForm, featured: e.target.checked })} />
+                <span>Featured on homepage</span>
+              </label>
+              <div className="panel__actions">
+                <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>
+                  {editingConcertId ? 'Save changes' : 'Create draft'}
+                </button>
+                {editingConcertId ? (
+                  <button type="button" className="btn btn--ghost btn--sm"
+                    onClick={() => { setEditingConcertId(null); setConcertForm(EMPTY_CONCERT); }}>
+                    Cancel
+                  </button>
+                ) : null}
+              </div>
+            </form>
+
+            <div className="panel">
+              <h3 className="panel__subtitle">All concerts ({concerts.length})</h3>
+              <div className="table-scroll">
+                <table className="admin-table">
+                  <thead>
+                    <tr>
+                      <th>Concert</th>
+                      <th>Status</th>
+                      <th>Shows</th>
+                      <th>Sold</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {shows.map((sh) => (
-                      <tr key={sh.id} className={sh.id === selectedInvShowId ? 'row-selected' : ''}>
+                    {concerts.map((c) => (
+                      <tr key={c.id}>
                         <td>
-                          <strong>{sh.eventTitle}</strong>
-                          <div><small className="muted">{sh.label || sh.id}</small></div>
+                          <strong>{c.title}</strong>
+                          <div><small className="muted">{c.artist} · {c.genre}</small></div>
                         </td>
-                        <td>
-                          <div>{formatShowDateTime(sh.startsAt)}</div>
-                          <small className="muted">{sh.venueName}, {sh.venueCity}</small>
-                        </td>
-                        <td><span className="badge badge--muted">{sh.status}</span></td>
-                        <td>{sh.available}/{sh.total}</td>
+                        <td><Badge tone={statusTone(c.status)}>{c.status}</Badge></td>
+                        <td>{c.showCount}</td>
+                        <td>{c.ticketsSold}</td>
                         <td>
                           <div className="action-row">
-                            <button type="button" className="btn btn--secondary btn--sm"
-                              onClick={() => setSelectedInvShowId(sh.id)}>
-                              Manage
+                            <button type="button" className="btn btn--secondary btn--sm" disabled={busy}
+                              onClick={() => {
+                                setEditingConcertId(c.id);
+                                setConcertForm({
+                                  title: c.title,
+                                  artist: c.artist,
+                                  genre: c.genre,
+                                  description: c.description,
+                                  posterUrl: c.posterUrl,
+                                  featured: c.featured,
+                                });
+                              }}>
+                              Edit
                             </button>
-                            {sh.status !== 'ON_SALE' && sh.status !== 'ARCHIVED' ? (
+                            {c.status !== 'PUBLISHED' && c.status !== 'ARCHIVED' ? (
                               <button type="button" className="btn btn--primary btn--sm" disabled={busy}
-                                onClick={() => handleShowStatus(sh, 'ON_SALE')}>
-                                On sale
+                                onClick={() => requestConcertStatus(c, 'PUBLISHED')}>
+                                Publish
                               </button>
                             ) : null}
-                            {sh.status !== 'CANCELLED' && sh.status !== 'ARCHIVED' ? (
+                            {c.status === 'PUBLISHED' ? (
+                              <button type="button" className="btn btn--ghost btn--sm" disabled={busy}
+                                onClick={() => requestConcertStatus(c, 'DRAFT')}>
+                                Unpublish
+                              </button>
+                            ) : null}
+                            {c.status !== 'CANCELLED' && c.status !== 'ARCHIVED' ? (
                               <button type="button" className="btn btn--danger btn--sm" disabled={busy}
-                                onClick={() => handleShowStatus(sh, 'CANCELLED')}>
+                                onClick={() => requestConcertStatus(c, 'CANCELLED')}>
                                 Cancel
+                              </button>
+                            ) : null}
+                            {c.status !== 'ARCHIVED' ? (
+                              <button type="button" className="btn btn--ghost btn--sm" disabled={busy}
+                                onClick={() => requestConcertStatus(c, 'ARCHIVED')}>
+                                Archive
                               </button>
                             ) : null}
                           </div>
@@ -707,201 +586,405 @@ export default function AdminDashboard({ session, showToast }) {
               </div>
             </div>
           </div>
+        ) : null}
 
-          {inventory ? (
-            <div className="panel">
-              <div className="panel__header">
-                <h3 className="panel__subtitle">
-                  Inventory &amp; pricing: {inventory.show.eventTitle} — {inventory.show.label || inventory.show.id}
-                </h3>
-                <span className="panel__count">
-                  {inventory.counts.available} avail · {inventory.counts.held} held · {inventory.counts.sold} sold · {inventory.counts.blocked} blocked
-                </span>
-              </div>
-
-              <div className="tiers-editor">
-                {inventory.pricingTiers.map((tier) => {
-                  const draft = tierDrafts[tier.id] || { name: tier.name, pricePaise: String(tier.pricePaise) };
-                  return (
-                    <div key={tier.id} className="tier-edit-row">
-                      <span className="muted">Rows {tier.rowStart}–{tier.rowEnd}</span>
-                      <input className="field-input" value={draft.name}
-                        aria-label={`Tier name ${tier.key}`}
-                        onChange={(e) => setTierDrafts({
-                          ...tierDrafts,
-                          [tier.id]: { ...draft, name: e.target.value },
-                        })} />
-                      <input type="number" className="field-input" min={1} value={draft.pricePaise}
-                        aria-label={`Tier price paise ${tier.key}`}
-                        onChange={(e) => setTierDrafts({
-                          ...tierDrafts,
-                          [tier.id]: { ...draft, pricePaise: e.target.value },
-                        })} />
-                      <span className="muted">{formatPaise(Number(draft.pricePaise) || 0)}</span>
-                      <button type="button" className="btn btn--secondary btn--sm" disabled={busy}
-                        onClick={() => handleSaveTier(tier.id)}>
-                        Save tier
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="inv-toolbar">
-                <span>Selected: {invSelectedSeats.length} seat(s)</span>
-                <button type="button" className="btn btn--secondary btn--sm"
-                  disabled={busy || invSelectedSeats.length === 0}
-                  onClick={() => handleSeatBatch('BLOCK')}>
-                  Block
+        {tab === 'venues' ? (
+          <div className="admin-grid">
+            <form className="panel admin-form" onSubmit={handleSaveVenue}>
+              <h3 className="panel__subtitle">{editingVenueId ? 'Edit venue' : 'Add venue'}</h3>
+              <label className="field-label">Venue name
+                <input className="field-input" required maxLength={150}
+                  value={venueForm.name}
+                  onChange={(e) => setVenueForm({ ...venueForm, name: e.target.value })} />
+              </label>
+              <label className="field-label">City
+                <input className="field-input" required maxLength={100}
+                  value={venueForm.city}
+                  onChange={(e) => setVenueForm({ ...venueForm, city: e.target.value })} />
+              </label>
+              <label className="field-label">Address
+                <textarea className="field-input" rows={2} required maxLength={300}
+                  value={venueForm.address}
+                  onChange={(e) => setVenueForm({ ...venueForm, address: e.target.value })} />
+              </label>
+              <div className="panel__actions">
+                <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>
+                  {editingVenueId ? 'Save venue' : 'Create venue'}
                 </button>
-                <button type="button" className="btn btn--secondary btn--sm"
-                  disabled={busy || invSelectedSeats.length === 0}
-                  onClick={() => handleSeatBatch('UNBLOCK')}>
-                  Unblock
-                </button>
-                <select className="field-input" value={invTargetTierId}
-                  onChange={(e) => setInvTargetTierId(e.target.value)}>
-                  {inventory.pricingTiers.map((t) => (
-                    <option key={t.id} value={t.id}>{t.name} ({formatPaise(t.pricePaise)})</option>
-                  ))}
-                </select>
-                <button type="button" className="btn btn--primary btn--sm"
-                  disabled={busy || invSelectedSeats.length === 0 || !invTargetTierId}
-                  onClick={() => handleSeatBatch('SET_TIER')}>
-                  Move to tier
-                </button>
-                {invSelectedSeats.length > 0 ? (
+                {editingVenueId ? (
                   <button type="button" className="btn btn--ghost btn--sm"
-                    onClick={() => setInvSelectedSeats([])}>
-                    Clear
+                    onClick={() => { setEditingVenueId(null); setVenueForm(EMPTY_VENUE); }}>
+                    Cancel
                   </button>
                 ) : null}
               </div>
+            </form>
 
-              <div className="inv-seat-grid">
-                {inventory.seats.map((seat) => {
-                  const selected = invSelectedSeats.includes(seat.id);
-                  return (
-                    <button
-                      key={seat.id}
-                      type="button"
-                      className={`inv-seat inv-seat--${seat.status.toLowerCase()} ${selected ? 'inv-seat--selected' : ''}`}
-                      title={`${seat.id} · ${seat.tierName} · ${formatPaise(seat.pricePaise)} · ${seat.status}`}
-                      onClick={() => toggleInvSeat(seat.id)}
-                    >
-                      {seat.id}
-                    </button>
-                  );
-                })}
+            <div className="panel">
+              <h3 className="panel__subtitle">Venues ({venues.length})</h3>
+              <div className="table-scroll">
+                <table className="admin-table">
+                  <thead>
+                    <tr>
+                      <th>Venue</th>
+                      <th>City</th>
+                      <th>Address</th>
+                      <th>Shows</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {venues.map((v) => (
+                      <tr key={v.id}>
+                        <td><strong>{v.name}</strong></td>
+                        <td>{v.city}</td>
+                        <td>{v.address}</td>
+                        <td>{v.showCount}</td>
+                        <td>
+                          <button type="button" className="btn btn--secondary btn--sm" disabled={busy}
+                            onClick={() => {
+                              setEditingVenueId(v.id);
+                              setVenueForm({ name: v.name, city: v.city, address: v.address });
+                            }}>
+                            Edit
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {tab === 'bookings' ? (
-        <div className="panel">
-          <div className="bookings-filters">
-            <input
-              type="search"
-              className="field-input"
-              aria-label="Search bookings"
-              placeholder="Search booking ref, ticket ID, customer name or email…"
-              value={bookingFilters.q}
-              onChange={(e) => setBookingFilters({ ...bookingFilters, q: e.target.value, page: 1 })}
-            />
-            <select
-              className="field-input"
-              aria-label="Filter bookings by show"
-              value={bookingFilters.showId}
-              onChange={(e) => setBookingFilters({ ...bookingFilters, showId: e.target.value, page: 1 })}
-            >
-              <option value="">All shows</option>
-              {shows.map((sh) => (
-                <option key={sh.id} value={sh.id}>{sh.eventTitle} — {sh.label || sh.venueCity}</option>
-              ))}
-            </select>
-            <select
-              className="field-input"
-              aria-label="Filter bookings by status"
-              value={bookingFilters.status}
-              onChange={(e) => setBookingFilters({ ...bookingFilters, status: e.target.value, page: 1 })}
-            >
-              <option value="PAID">Paid</option>
-              <option value="ALL">All statuses</option>
-              <option value="ACTIVE">Active holds</option>
-              <option value="RELEASED">Cancelled holds</option>
-              <option value="EXPIRED">Expired holds</option>
-            </select>
           </div>
+        ) : null}
 
-          <div className="table-scroll">
-            <table className="admin-table">
-              <thead>
-                <tr>
-                  <th>Booking Ref</th>
-                  <th>Customer</th>
-                  <th>Concert / Show</th>
-                  <th>Seats &amp; Tickets</th>
-                  <th>Amount</th>
-                  <th>Status</th>
-                  <th>Created</th>
-                </tr>
-              </thead>
-              <tbody>
-                {bookingsData.items.length === 0 ? (
-                  <tr><td colSpan={7} className="muted">No matching records found.</td></tr>
-                ) : bookingsData.items.map((item) => (
-                  <tr key={item.holdId}>
-                    <td className="mono">{item.bookingReference || item.holdId}</td>
-                    <td>
-                      <div>{item.customerName}</div>
-                      <small className="muted">{item.customerEmail || (item.customerArchived ? 'Archived owner' : '—')}</small>
-                    </td>
-                    <td>
-                      <div>{item.eventTitle}</div>
-                      <small className="muted">{item.showLabel || item.venueCity}</small>
-                    </td>
-                    <td>
-                      <div>{(item.seatIds || []).join(', ')}</div>
-                      {item.ticketCodes?.length ? (
-                        <small className="mono muted">{item.ticketCodes.join(', ')}</small>
-                      ) : null}
-                    </td>
-                    <td>{formatPaise(item.totalPaise)}</td>
-                    <td><span className="badge badge--muted">{item.status}</span></td>
-                    <td><small>{formatShowDateTime(item.createdAt)}</small></td>
-                  </tr>
+        {tab === 'shows' ? (
+          <>
+            <div className="admin-grid">
+              <form className="panel admin-form" onSubmit={handleCreateShow}>
+                <h3 className="panel__subtitle">Schedule new show</h3>
+                <label className="field-label">Concert
+                  <select className="field-input" required value={showForm.eventId}
+                    onChange={(e) => setShowForm({ ...showForm, eventId: e.target.value })}>
+                    {concerts.map((c) => (
+                      <option key={c.id} value={c.id}>{c.title} ({c.status})</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-label">Venue
+                  <select className="field-input" required value={showForm.venueId}
+                    onChange={(e) => setShowForm({ ...showForm, venueId: e.target.value })}>
+                    {venues.map((v) => (
+                      <option key={v.id} value={v.id}>{v.name} — {v.city}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-label">Show label
+                  <input className="field-input" maxLength={120} value={showForm.label}
+                    onChange={(e) => setShowForm({ ...showForm, label: e.target.value })} />
+                </label>
+                <label className="field-label">Starts at (local)
+                  <input type="datetime-local" className="field-input" required value={showForm.startsAt}
+                    onChange={(e) => setShowForm({ ...showForm, startsAt: e.target.value })} />
+                </label>
+                <div className="form-row-2">
+                  <label className="field-label">Booking opens
+                    <input type="datetime-local" className="field-input" required value={showForm.bookingOpensAt}
+                      onChange={(e) => setShowForm({ ...showForm, bookingOpensAt: e.target.value })} />
+                  </label>
+                  <label className="field-label">Booking closes
+                    <input type="datetime-local" className="field-input" required value={showForm.bookingClosesAt}
+                      onChange={(e) => setShowForm({ ...showForm, bookingClosesAt: e.target.value })} />
+                  </label>
+                </div>
+                <div className="form-row-2">
+                  <label className="field-label">Rows (1–26)
+                    <input type="number" className="field-input" min={1} max={26} required value={showForm.seatRows}
+                      onChange={(e) => setShowForm({ ...showForm, seatRows: e.target.value })} />
+                  </label>
+                  <label className="field-label">Seats/row (1–100)
+                    <input type="number" className="field-input" min={1} max={100} required value={showForm.seatsPerRow}
+                      onChange={(e) => setShowForm({ ...showForm, seatsPerRow: e.target.value })} />
+                  </label>
+                </div>
+                <div className="form-row-3">
+                  <label className="field-label">Premium (paise)
+                    <input type="number" className="field-input" min={100} step={100} required value={showForm.premiumPricePaise}
+                      onChange={(e) => setShowForm({ ...showForm, premiumPricePaise: e.target.value })} />
+                  </label>
+                  <label className="field-label">Standard (paise)
+                    <input type="number" className="field-input" min={100} step={100} required value={showForm.standardPricePaise}
+                      onChange={(e) => setShowForm({ ...showForm, standardPricePaise: e.target.value })} />
+                  </label>
+                  <label className="field-label">Economy (paise)
+                    <input type="number" className="field-input" min={100} step={100} required value={showForm.economyPricePaise}
+                      onChange={(e) => setShowForm({ ...showForm, economyPricePaise: e.target.value })} />
+                  </label>
+                </div>
+                <button type="submit" className="btn btn--primary btn--sm" disabled={busy || concerts.length === 0 || venues.length === 0}>
+                  Create show &amp; seats
+                </button>
+              </form>
+
+              <div className="panel">
+                <h3 className="panel__subtitle">All shows ({shows.length})</h3>
+                <div className="table-scroll">
+                  <table className="admin-table">
+                    <thead>
+                      <tr>
+                        <th>Concert / Show</th>
+                        <th>Date / Venue</th>
+                        <th>Status</th>
+                        <th>Avail</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {shows.map((sh) => (
+                        <tr key={sh.id} className={sh.id === selectedInvShowId ? 'row-selected' : ''}>
+                          <td>
+                            <strong>{sh.eventTitle}</strong>
+                            <div><small className="muted">{sh.label || sh.id}</small></div>
+                          </td>
+                          <td>
+                            <div>{formatShowDateTime(sh.startsAt)}</div>
+                            <small className="muted">{sh.venueName}, {sh.venueCity}</small>
+                          </td>
+                          <td><Badge tone={statusTone(sh.status)}>{sh.status}</Badge></td>
+                          <td>{sh.available}/{sh.total}</td>
+                          <td>
+                            <div className="action-row">
+                              <button type="button" className="btn btn--secondary btn--sm"
+                                onClick={() => setSelectedInvShowId(sh.id)}>
+                                Manage
+                              </button>
+                              {sh.status !== 'ON_SALE' && sh.status !== 'ARCHIVED' ? (
+                                <button type="button" className="btn btn--primary btn--sm" disabled={busy}
+                                  onClick={() => requestShowStatus(sh, 'ON_SALE')}>
+                                  On sale
+                                </button>
+                              ) : null}
+                              {sh.status !== 'CANCELLED' && sh.status !== 'ARCHIVED' ? (
+                                <button type="button" className="btn btn--danger btn--sm" disabled={busy}
+                                  onClick={() => requestShowStatus(sh, 'CANCELLED')}>
+                                  Cancel
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            {inventory ? (
+              <div className="panel">
+                <div className="panel__header">
+                  <h3 className="panel__subtitle">
+                    Inventory &amp; pricing: {inventory.show.eventTitle} — {inventory.show.label || inventory.show.id}
+                  </h3>
+                  <span className="panel__count">
+                    {inventory.counts.available} avail · {inventory.counts.held} held · {inventory.counts.sold} sold · {inventory.counts.blocked} blocked
+                  </span>
+                </div>
+
+                <div className="tiers-editor">
+                  {inventory.pricingTiers.map((tier) => {
+                    const draft = tierDrafts[tier.id] || { name: tier.name, pricePaise: String(tier.pricePaise) };
+                    return (
+                      <div key={tier.id} className="tier-edit-row">
+                        <span className="muted">Rows {tier.rowStart}–{tier.rowEnd}</span>
+                        <input className="field-input" value={draft.name}
+                          aria-label={`Tier name ${tier.key}`}
+                          onChange={(e) => setTierDrafts({
+                            ...tierDrafts,
+                            [tier.id]: { ...draft, name: e.target.value },
+                          })} />
+                        <input type="number" className="field-input" min={1} value={draft.pricePaise}
+                          aria-label={`Tier price paise ${tier.key}`}
+                          onChange={(e) => setTierDrafts({
+                            ...tierDrafts,
+                            [tier.id]: { ...draft, pricePaise: e.target.value },
+                          })} />
+                        <span className="muted">{formatPaise(Number(draft.pricePaise) || 0)}</span>
+                        <button type="button" className="btn btn--secondary btn--sm" disabled={busy}
+                          onClick={() => handleSaveTier(tier.id)}>
+                          Save tier
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="inv-toolbar">
+                  <span>Selected: {invSelectedSeats.length} seat(s)</span>
+                  <button type="button" className="btn btn--secondary btn--sm"
+                    disabled={busy || invSelectedSeats.length === 0}
+                    onClick={() => handleSeatBatch('BLOCK')}>
+                    Block
+                  </button>
+                  <button type="button" className="btn btn--secondary btn--sm"
+                    disabled={busy || invSelectedSeats.length === 0}
+                    onClick={() => handleSeatBatch('UNBLOCK')}>
+                    Unblock
+                  </button>
+                  <select className="field-input" value={invTargetTierId}
+                    onChange={(e) => setInvTargetTierId(e.target.value)}>
+                    {inventory.pricingTiers.map((t) => (
+                      <option key={t.id} value={t.id}>{t.name} ({formatPaise(t.pricePaise)})</option>
+                    ))}
+                  </select>
+                  <button type="button" className="btn btn--primary btn--sm"
+                    disabled={busy || invSelectedSeats.length === 0 || !invTargetTierId}
+                    onClick={() => handleSeatBatch('SET_TIER')}>
+                    Move to tier
+                  </button>
+                  {invSelectedSeats.length > 0 ? (
+                    <button type="button" className="btn btn--ghost btn--sm" onClick={() => setInvSelectedSeats([])}>
+                      Clear
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="inv-seat-grid">
+                  {inventory.seats.map((seat) => {
+                    const selected = invSelectedSeats.includes(seat.id);
+                    return (
+                      <button
+                        key={seat.id}
+                        type="button"
+                        className={`inv-seat inv-seat--${seat.status.toLowerCase()} ${selected ? 'inv-seat--selected' : ''}`}
+                        title={`${seat.id} · ${seat.tierName} · ${formatPaise(seat.pricePaise)} · ${seat.status}`}
+                        onClick={() => toggleInvSeat(seat.id)}
+                      >
+                        {seat.id}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </>
+        ) : null}
+
+        {tab === 'bookings' ? (
+          <div className="panel">
+            <div className="bookings-filters">
+              <input
+                type="search"
+                className="field-input"
+                aria-label="Search bookings"
+                placeholder="Search booking ref, ticket code, customer name or email…"
+                value={bookingFilters.q}
+                onChange={(e) => setBookingFilters({ ...bookingFilters, q: e.target.value, page: 1 })}
+              />
+              <select
+                className="field-input"
+                aria-label="Filter bookings by show"
+                value={bookingFilters.showId}
+                onChange={(e) => setBookingFilters({ ...bookingFilters, showId: e.target.value, page: 1 })}
+              >
+                <option value="">All shows</option>
+                {shows.map((sh) => (
+                  <option key={sh.id} value={sh.id}>{sh.eventTitle} — {sh.label || sh.venueCity}</option>
                 ))}
-              </tbody>
-            </table>
-          </div>
+              </select>
+              <select
+                className="field-input"
+                aria-label="Filter bookings by status"
+                value={bookingFilters.status}
+                onChange={(e) => setBookingFilters({ ...bookingFilters, status: e.target.value, page: 1 })}
+              >
+                <option value="PAID">Paid</option>
+                <option value="ALL">All statuses</option>
+                <option value="ACTIVE">Active holds</option>
+                <option value="RELEASED">Cancelled holds</option>
+                <option value="EXPIRED">Expired holds</option>
+              </select>
+            </div>
 
-          <div className="pagination-row">
-            <span className="muted">
-              Page {bookingsData.page} of {bookingsData.totalPages} ({bookingsData.total} records)
-            </span>
-            <div className="panel__actions">
-              <button
-                type="button"
-                className="btn btn--secondary btn--sm"
-                disabled={bookingsData.page <= 1}
-                onClick={() => setBookingFilters({ ...bookingFilters, page: bookingFilters.page - 1 })}
-              >
-                Previous
-              </button>
-              <button
-                type="button"
-                className="btn btn--secondary btn--sm"
-                disabled={bookingsData.page >= bookingsData.totalPages}
-                onClick={() => setBookingFilters({ ...bookingFilters, page: bookingFilters.page + 1 })}
-              >
-                Next
-              </button>
+            <div className="table-scroll">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Booking Ref</th>
+                    <th>Customer</th>
+                    <th>Concert / Show</th>
+                    <th>Seats &amp; Tickets</th>
+                    <th>Amount</th>
+                    <th>Status</th>
+                    <th>Created</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {bookingsData.items.length === 0 ? (
+                    <tr><td colSpan={7} className="muted">No matching records found.</td></tr>
+                  ) : bookingsData.items.map((item) => (
+                    <tr key={item.holdId}>
+                      <td className="mono">{item.bookingReference || item.holdId}</td>
+                      <td>
+                        <div>{item.customerName}</div>
+                        <small className="muted">{item.customerEmail || (item.customerArchived ? 'Archived owner' : '—')}</small>
+                      </td>
+                      <td>
+                        <div>{item.eventTitle}</div>
+                        <small className="muted">{item.showLabel || item.venueCity}</small>
+                      </td>
+                      <td>
+                        <div>{(item.seatIds || []).join(', ')}</div>
+                        {item.ticketCodes?.length ? (
+                          <small className="mono muted">{item.ticketCodes.join(', ')}</small>
+                        ) : null}
+                      </td>
+                      <td>{formatPaise(item.totalPaise)}</td>
+                      <td><Badge tone={statusTone(item.status)}>{item.status}</Badge></td>
+                      <td><small>{formatShowDateTime(item.createdAt)}</small></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="pagination-row">
+              <span className="muted">
+                Page {bookingsData.page} of {bookingsData.totalPages} ({bookingsData.total} records)
+              </span>
+              <div className="panel__actions">
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  disabled={bookingsData.page <= 1}
+                  onClick={() => setBookingFilters({ ...bookingFilters, page: bookingFilters.page - 1 })}
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  disabled={bookingsData.page >= bookingsData.totalPages}
+                  onClick={() => setBookingFilters({ ...bookingFilters, page: bookingFilters.page + 1 })}
+                >
+                  Next
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      ) : null}
-    </section>
+        ) : null}
+      </div>
+
+      <ConfirmModal
+        open={Boolean(confirmState)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel || 'Confirm'}
+        danger={Boolean(confirmState?.danger)}
+        busy={busy}
+        onConfirm={() => confirmState?.onConfirm?.()}
+        onCancel={() => setConfirmState(null)}
+      />
+    </div>
   );
 }

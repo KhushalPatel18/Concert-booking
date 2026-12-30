@@ -14,7 +14,7 @@ export default function LiveStats({ showId, refreshTrigger, admin }) {
       setStats(s);
       setError(null);
     } catch (err) {
-      setError(err?.message || 'Unable to load stats');
+      setError(err?.message || 'Unable to load stats.');
     }
   }, [admin, showId]);
 
@@ -32,10 +32,10 @@ export default function LiveStats({ showId, refreshTrigger, admin }) {
       onToggle={(e) => setIsOpen(e.currentTarget.open)}
     >
       <summary className="live-stats__summary">
-        {admin ? 'Live stats & metrics' : 'Live stats'}
-        {showId ? ' (this show)' : ''}
+        {admin ? 'Live diagnostics & metrics' : 'Live availability stats'}
+        {showId ? ' · this show' : ''}
       </summary>
-      {error ? <p className="live-stats__error">{error}</p> : null}
+      {error ? <p className="muted" style={{ marginTop: 10 }}>{error}</p> : null}
       {stats ? (
         <div className="live-stats__grid">
           <div className="live-stats__card">
@@ -45,39 +45,33 @@ export default function LiveStats({ showId, refreshTrigger, admin }) {
               {stats.seats.blocked > 0 ? ` / ${stats.seats.blocked} blocked` : ''}
             </strong>
           </div>
-          {metrics && <>
-            <div className="live-stats__card">
-              <span className="live-stats__label">Holds</span>
-              <strong>
-                {metrics.holds.attempts} attempts / {metrics.holds.conflicts} conflicts (409)
-              </strong>
-            </div>
-            <div className="live-stats__card">
-              <span className="live-stats__label">Expired pay (410)</span>
-              <strong>{metrics.pay.expiredAttempts}</strong>
-            </div>
-            <div className="live-stats__card">
-              <span className="live-stats__label">Hold latency (5m)</span>
-              <strong>
-                p50 {metrics.latencyMs.hold.p50} ms / p99 {metrics.latencyMs.hold.p99} ms
-              </strong>
-            </div>
-            <div className="live-stats__card">
-              <span className="live-stats__label">Pay latency (5m)</span>
-              <strong>
-                p50 {metrics.latencyMs.pay.p50} ms / p99 {metrics.latencyMs.pay.p99} ms
-              </strong>
-            </div>
-            <div className="live-stats__card">
-              <span className="live-stats__label">SSE clients / Oversell</span>
-              <strong>
-                {metrics.sseClients} connected / oversell: {metrics.oversell}
-              </strong>
-            </div>
-          </>}
+          {metrics ? (
+            <>
+              <div className="live-stats__card">
+                <span className="live-stats__label">Holds</span>
+                <strong>{metrics.holds.attempts} attempts / {metrics.holds.conflicts} conflicts</strong>
+              </div>
+              <div className="live-stats__card">
+                <span className="live-stats__label">Expired pay (410)</span>
+                <strong>{metrics.pay.expiredAttempts}</strong>
+              </div>
+              <div className="live-stats__card">
+                <span className="live-stats__label">Hold latency (5m)</span>
+                <strong>p50 {metrics.latencyMs.hold.p50} ms / p99 {metrics.latencyMs.hold.p99} ms</strong>
+              </div>
+              <div className="live-stats__card">
+                <span className="live-stats__label">Pay latency (5m)</span>
+                <strong>p50 {metrics.latencyMs.pay.p50} ms / p99 {metrics.latencyMs.pay.p99} ms</strong>
+              </div>
+              <div className="live-stats__card">
+                <span className="live-stats__label">SSE / Oversell</span>
+                <strong>{metrics.sseClients} connected / oversell: {metrics.oversell}</strong>
+              </div>
+            </>
+          ) : null}
         </div>
       ) : (
-        <p className="live-stats__loading">Loading stats...</p>
+        <p className="muted" style={{ marginTop: 10 }}>Loading stats…</p>
       )}
     </details>
   );

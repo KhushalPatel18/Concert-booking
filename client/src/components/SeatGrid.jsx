@@ -3,6 +3,8 @@ import Seat from './Seat.jsx';
 import { getTierForSeat } from '../tiers.js';
 import { formatPaiseWhole } from '../format.js';
 
+const ZOOM_LEVELS = [0.75, 0.9, 1, 1.15, 1.3];
+
 export default function SeatGrid({
   seats,
   selectedSet,
@@ -16,6 +18,8 @@ export default function SeatGrid({
   onSuggestSeats,
 }) {
   const [findCount, setFindCount] = useState(2);
+  const [zoomIndex, setZoomIndex] = useState(2); // 100%
+  const zoom = ZOOM_LEVELS[zoomIndex];
 
   const rows = useMemo(() => {
     const grouped = new Map();
@@ -48,7 +52,6 @@ export default function SeatGrid({
     return { available, held, sold, blocked, soldMine };
   }, [seats, mySoldSeatSet]);
 
-  // Derive tier legend directly from PostgreSQL show tier metadata & current seat prices.
   const tierLegend = useMemo(() => {
     const seen = new Map();
     for (const seat of seats) {
@@ -66,62 +69,27 @@ export default function SeatGrid({
   }, [seats]);
 
   return (
-    <section className="grid-section" aria-label="Seat map">
-      <div className="grid-toolbar">
-        <div className="legend" aria-label="Seat status legend">
-          <span className="legend__item">
-            <span className="legend__swatch legend__swatch--available" aria-hidden="true" />
-            Available ({counts.available})
-          </span>
-          <span className="legend__item">
-            <span className="legend__swatch legend__swatch--selected" aria-hidden="true" />
-            Selected ({selectedSet.size})
-          </span>
-          <span className="legend__item">
-            <span className="legend__swatch legend__swatch--mine" aria-hidden="true">●</span>
-            Held by you
-          </span>
-          <span className="legend__item">
-            <span className="legend__swatch legend__swatch--held-other" aria-hidden="true">H</span>
-            Held by other ({counts.held})
-          </span>
-          <span className="legend__item">
-            <span className="legend__swatch legend__swatch--sold" aria-hidden="true">×</span>
-            Sold ({counts.sold})
-          </span>
-          <span className="legend__item">
-            <span className="legend__swatch legend__swatch--sold-mine" aria-hidden="true">✓</span>
-            Bought by you ({counts.soldMine})
-          </span>
-          {counts.blocked > 0 ? (
-            <span className="legend__item">
-              <span className="legend__swatch legend__swatch--blocked" aria-hidden="true">–</span>
-              Unavailable ({counts.blocked})
-            </span>
-          ) : null}
-        </div>
-
+    <section className="seatmap-card" aria-label="Interactive seat map">
+      <div className="seatmap-toolbar">
         <form
-          className="finder"
+          className="finder-form"
           onSubmit={(e) => {
             e.preventDefault();
             onSuggestSeats(findCount);
           }}
         >
-          <label className="finder__label" htmlFor="finder-count">
-            Best
+          <label htmlFor="finder-count" className="muted" style={{ fontSize: '0.82rem' }}>
+            Seats together
           </label>
           <select
             id="finder-count"
-            className="finder__select"
+            className="field-input"
             value={findCount}
             disabled={isSuggesting || bookingDisabled}
             onChange={(e) => setFindCount(Number(e.target.value))}
           >
             {Array.from({ length: maxSeats }, (_, idx) => idx + 1).map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
+              <option key={n} value={n}>{n}</option>
             ))}
           </select>
           <button
@@ -129,69 +97,127 @@ export default function SeatGrid({
             className="btn btn--secondary btn--sm"
             disabled={isSuggesting || isLoading || bookingDisabled}
           >
-            {isSuggesting ? 'Finding...' : `Find best ${findCount} seats together`}
+            {isSuggesting ? 'Finding…' : `Find best ${findCount}`}
           </button>
         </form>
+
+        <div className="zoom-controls" aria-label="Seat map zoom">
+          <button
+            type="button"
+            aria-label="Zoom out seat map"
+            disabled={zoomIndex === 0}
+            onClick={() => setZoomIndex((i) => Math.max(0, i - 1))}
+          >
+            −
+          </button>
+          <span>{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            aria-label="Zoom in seat map"
+            disabled={zoomIndex === ZOOM_LEVELS.length - 1}
+            onClick={() => setZoomIndex((i) => Math.min(ZOOM_LEVELS.length - 1, i + 1))}
+          >
+            +
+          </button>
+        </div>
+      </div>
+
+      <div className="legend-row" aria-label="Seat status legend">
+        <span className="legend-item">
+          <span className="legend-swatch legend-swatch--available" aria-hidden="true" />
+          Available ({counts.available})
+        </span>
+        <span className="legend-item">
+          <span className="legend-swatch legend-swatch--selected" aria-hidden="true">✓</span>
+          Selected ({selectedSet.size})
+        </span>
+        <span className="legend-item">
+          <span className="legend-swatch legend-swatch--mine" aria-hidden="true">●</span>
+          Your hold
+        </span>
+        <span className="legend-item">
+          <span className="legend-swatch legend-swatch--held-other" aria-hidden="true">H</span>
+          Held ({counts.held})
+        </span>
+        <span className="legend-item">
+          <span className="legend-swatch legend-swatch--sold" aria-hidden="true">×</span>
+          Sold ({counts.sold})
+        </span>
+        <span className="legend-item">
+          <span className="legend-swatch legend-swatch--sold-mine" aria-hidden="true">✓</span>
+          Yours ({counts.soldMine})
+        </span>
+        {counts.blocked > 0 ? (
+          <span className="legend-item">
+            <span className="legend-swatch legend-swatch--blocked" aria-hidden="true">–</span>
+            Unavailable ({counts.blocked})
+          </span>
+        ) : null}
       </div>
 
       {tierLegend.length > 0 ? (
-        <div className="tier-legend" aria-label="Price tiers">
+        <div className="tier-strip" aria-label="Pricing tiers">
           {tierLegend.map((tier) => (
-            <span key={`${tier.label}-${tier.pricePaise}`} className="tier-legend__item">
-              <span
-                className={`tier-legend__swatch tier-legend__swatch--${tier.key}`}
-                aria-hidden="true"
-              />
-              {tier.label}: {formatPaiseWhole(tier.pricePaise)}
+            <span key={`${tier.label}-${tier.pricePaise}`} className="tier-strip__item">
+              <span className={`tier-dot tier-dot--${tier.key}`} aria-hidden="true" />
+              <span>{tier.label}: <strong>{formatPaiseWhole(tier.pricePaise)}</strong></span>
             </span>
           ))}
         </div>
       ) : null}
 
       {suggestionNote ? (
-        <p className="suggestion-banner" role="status">
-          {suggestionNote}
-        </p>
+        <div className="banner banner--info" role="status">
+          <span>{suggestionNote}</span>
+        </div>
       ) : null}
 
-      <div className="stage" role="presentation">
+      <div className="stage-arc" role="presentation">
         STAGE
       </div>
 
       {isLoading && seats.length === 0 ? (
-        <p className="grid-loading">Loading seats...</p>
+        <div style={{ padding: '24px 0', display: 'grid', gap: 10 }}>
+          <div className="skeleton skeleton-line" />
+          <div className="skeleton skeleton-line skeleton-line--mid" />
+          <div className="skeleton skeleton-line" />
+        </div>
       ) : seats.length === 0 ? (
-        <p className="grid-loading">No seats are configured for this show.</p>
+        <p className="panel__empty" style={{ textAlign: 'center', padding: '24px 0' }}>
+          No seats are configured for this show.
+        </p>
       ) : (
-        <div className="grid-scroll">
-          <div className="seat-rows">
-            {rows.map(([rowLabel, rowSeats]) => (
-              <div key={rowLabel} className="seat-row">
-                <div className="seat-row__label" aria-hidden="true">
-                  {rowLabel}
+        <div className="seat-scroll">
+          <div className="seat-zoom-stage" style={{ zoom }}>
+            <div className="seat-rows">
+              {rows.map(([rowLabel, rowSeats]) => (
+                <div key={rowLabel} className="seat-row">
+                  <div className="seat-row__label" aria-hidden="true">
+                    {rowLabel}
+                  </div>
+                  <div className="seat-row__seats">
+                    {rowSeats.map((seat) => (
+                      <Seat
+                        key={seat.id}
+                        id={seat.id}
+                        row={seat.row}
+                        number={seat.number}
+                        pricePaise={seat.pricePaise}
+                        tierId={seat.tierId}
+                        tierKey={seat.tierKey}
+                        tierName={seat.tierName}
+                        status={seat.status}
+                        mine={seat.mine}
+                        isSelected={selectedSet.has(seat.id)}
+                        isBoughtByMe={mySoldSeatSet.has(seat.id)}
+                        bookingDisabled={bookingDisabled}
+                        onToggle={onToggleSeat}
+                      />
+                    ))}
+                  </div>
                 </div>
-                <div className="seat-row__seats">
-                  {rowSeats.map((seat) => (
-                    <Seat
-                      key={seat.id}
-                      id={seat.id}
-                      row={seat.row}
-                      number={seat.number}
-                      pricePaise={seat.pricePaise}
-                      tierId={seat.tierId}
-                      tierKey={seat.tierKey}
-                      tierName={seat.tierName}
-                      status={seat.status}
-                      mine={seat.mine}
-                      isSelected={selectedSet.has(seat.id)}
-                      isBoughtByMe={mySoldSeatSet.has(seat.id)}
-                      bookingDisabled={bookingDisabled}
-                      onToggle={onToggleSeat}
-                    />
-                  ))}
-                </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
         </div>
       )}

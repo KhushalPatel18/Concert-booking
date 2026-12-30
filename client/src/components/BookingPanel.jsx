@@ -21,24 +21,20 @@ function TierBreakdown({ seats }) {
   );
 }
 
-function SoldAndBoughtSummary({ soldSeats, myShowBookings, onOpenTickets }) {
+function ShowStatusCard({ soldSeats, myShowBookings, onOpenTickets }) {
   const myBoughtSeatIds = myShowBookings.flatMap((b) => b.seatIds);
 
   return (
-    <div className="panel panel--secondary" aria-label="Show sales summary">
-      <div className="panel__header">
-        <h3 className="panel__subtitle">Show seat status</h3>
+    <div className="panel" aria-label="Show ticket summary">
+      <div className="panel__header" style={{ marginBottom: 10 }}>
+        <h3 className="panel__subtitle">This show</h3>
         <span className="panel__count">{soldSeats.length} sold</span>
       </div>
 
-      <dl className="summary-list">
+      <dl className="summary-list" style={{ marginBottom: myShowBookings.length > 0 ? 12 : 0 }}>
         <div className="summary-list__row">
-          <dt>Your tickets here</dt>
+          <dt>Your seats</dt>
           <dd>{myBoughtSeatIds.length > 0 ? myBoughtSeatIds.join(', ') : 'None yet'}</dd>
-        </div>
-        <div className="summary-list__row">
-          <dt>Sold seats</dt>
-          <dd>{soldSeats.length > 0 ? `${soldSeats.length} seat(s)` : 'None yet'}</dd>
         </div>
       </dl>
 
@@ -89,11 +85,11 @@ export default function BookingPanel({
 
   if (bookingReceipt) {
     mainCard = (
-      <div className="panel" aria-label="Booking summary">
-        <div className="panel__badge panel__badge--success">Booked!</div>
-        <h2 className="panel__title">Tickets confirmed</h2>
-        <p className="panel__sim-note">
-          Simulated checkout completed — no real payment was charged.
+      <div className="panel" aria-label="Booking confirmation">
+        <div className="confirm-icon" aria-hidden="true">✓</div>
+        <h2 className="panel__title" style={{ marginBottom: 6 }}>Booking confirmed</h2>
+        <p className="panel__note">
+          Simulated checkout completed. No real payment was charged.
         </p>
         <dl className="summary-list">
           {bookingReceipt.bookingReference ? (
@@ -116,26 +112,26 @@ export default function BookingPanel({
           </div>
           {Array.isArray(bookingReceipt.ticketCodes) && bookingReceipt.ticketCodes.length > 0 ? (
             <div className="summary-list__row">
-              <dt>Ticket ID(s)</dt>
+              <dt>Ticket code(s)</dt>
               <dd className="mono">{bookingReceipt.ticketCodes.join(', ')}</dd>
             </div>
           ) : null}
         </dl>
         <div className="panel__actions">
-          <button type="button" className="btn btn--primary" onClick={onOpenTickets}>
+          <button type="button" className="btn btn--primary btn--full" onClick={onOpenTickets}>
             View my tickets
           </button>
-          <button type="button" className="btn btn--secondary" onClick={onResetReceipt}>
-            Book more seats
+          <button type="button" className="btn btn--secondary btn--full btn--sm" onClick={onResetReceipt}>
+            Select more seats
           </button>
         </div>
       </div>
     );
   } else if (activeHold) {
     mainCard = (
-      <div className="panel" aria-label="Active hold checkout">
+      <div className="panel" aria-label="Checkout summary">
         <div className="panel__header">
-          <h2 className="panel__title">Checkout · Active hold</h2>
+          <h2 className="panel__title">Checkout</h2>
           <span
             className={`countdown ${countdown.isUrgent ? 'countdown--urgent' : ''} ${
               countdown.isExpired ? 'countdown--expired' : ''
@@ -147,8 +143,8 @@ export default function BookingPanel({
         </div>
 
         {showInfo ? (
-          <p className="panel__show-meta">
-            <strong>{showInfo.eventTitle || showInfo.label}</strong>
+          <p className="panel__note">
+            <strong style={{ color: 'var(--text)' }}>{showInfo.eventTitle || showInfo.label}</strong>
             <br />
             {formatShowDateTime(showInfo.startsAt)}
           </p>
@@ -156,33 +152,33 @@ export default function BookingPanel({
 
         {countdown.isExpired ? (
           <p className="panel__expired-note" role="status">
-            Hold timer reached 00:00. Refreshing seat availability...
+            Your hold reached 00:00. Refreshing seat availability…
           </p>
         ) : null}
 
         <dl className="summary-list">
           <div className="summary-list__row">
-            <dt>Seats ({activeHold.seats.length})</dt>
+            <dt>Held seats ({activeHold.seats.length})</dt>
             <dd>{activeHold.seats.map((s) => s.id).join(', ')}</dd>
           </div>
         </dl>
 
         <TierBreakdown seats={activeHold.seats} />
 
-        <dl className="summary-list">
+        <dl className="summary-list" style={{ marginBottom: 4 }}>
           <div className="summary-list__row summary-list__row--total">
-            <dt>Total (simulated)</dt>
+            <dt>Order total</dt>
             <dd>{formatPaise(activeHold.totalPaise)}</dd>
           </div>
         </dl>
 
         <div className="sim-payment-box" role="note">
-          <strong>Simulated payment</strong> — demo checkout only. Do not enter real card information.
+          <strong>Simulated payment</strong> — demo checkout only. Do not enter real card details.
         </div>
 
         {!countdown.isExpired ? (
           <>
-            <label className="checkbox-row">
+            <label className="checkbox-row" style={{ marginBottom: 14 }}>
               <input
                 type="checkbox"
                 checked={simulateFail}
@@ -195,33 +191,31 @@ export default function BookingPanel({
             <div className="panel__actions">
               <button
                 type="button"
-                className="btn btn--primary"
+                className="btn btn--primary btn--full"
                 disabled={inFlight}
                 onClick={() => onPayHold(activeHold.holdId, simulateFail)}
               >
-                {inFlight ? 'Processing...' : 'Pay now (simulated)'}
+                {inFlight ? 'Processing…' : 'Pay now (simulated)'}
               </button>
               <button
                 type="button"
-                className="btn btn--secondary"
+                className="btn btn--ghost btn--full btn--sm"
                 disabled={inFlight}
                 onClick={() => onReleaseHold(activeHold.holdId)}
               >
-                Release seats
+                Release held seats
               </button>
             </div>
           </>
         ) : (
-          <div className="panel__actions">
-            <button
-              type="button"
-              className="btn btn--secondary btn--full"
-              disabled={inFlight}
-              onClick={() => onReleaseHold(activeHold.holdId)}
-            >
-              Clear hold
-            </button>
-          </div>
+          <button
+            type="button"
+            className="btn btn--secondary btn--full"
+            disabled={inFlight}
+            onClick={() => onReleaseHold(activeHold.holdId)}
+          >
+            Clear expired hold
+          </button>
         )}
       </div>
     );
@@ -229,9 +223,9 @@ export default function BookingPanel({
     const totalPaise = selectedSeats.reduce((sum, s) => sum + s.pricePaise, 0);
 
     mainCard = (
-      <div className="panel" aria-label="Seat selection">
+      <div className="panel" aria-label="Order summary">
         <div className="panel__header">
-          <h2 className="panel__title">Your selection</h2>
+          <h2 className="panel__title">Order summary</h2>
           <span className="panel__count">
             {selectedSeats.length}/{maxSeats}
           </span>
@@ -242,12 +236,14 @@ export default function BookingPanel({
             {BOOKING_REASON_LABELS[bookingReason] || BOOKING_REASON_LABELS.UNAVAILABLE}
           </p>
         ) : selectedSeats.length === 0 ? (
-          <p className="panel__empty">Click any green seat to select up to {maxSeats} seats.</p>
+          <p className="panel__empty">
+            Select up to {maxSeats} available seats on the map to reserve them for checkout.
+          </p>
         ) : (
           <>
             <dl className="summary-list">
               <div className="summary-list__row">
-                <dt>Seats</dt>
+                <dt>Selected</dt>
                 <dd>{selectedSeats.map((s) => s.id).join(', ')}</dd>
               </div>
             </dl>
@@ -264,7 +260,7 @@ export default function BookingPanel({
         <div className="panel__actions">
           <button
             type="button"
-            className="btn btn--primary"
+            className="btn btn--primary btn--full"
             disabled={bookingDisabled || selectedSeats.length === 0 || inFlight}
             onClick={onHoldSeats}
           >
@@ -273,17 +269,17 @@ export default function BookingPanel({
               : guest
                 ? 'Log in to hold seats'
                 : inFlight
-                  ? 'Holding...'
+                  ? 'Holding seats…'
                   : 'Hold seats'}
           </button>
           {selectedSeats.length > 0 && !bookingDisabled ? (
             <button
               type="button"
-              className="btn btn--ghost"
+              className="btn btn--ghost btn--full btn--sm"
               disabled={inFlight}
               onClick={onClearSelection}
             >
-              Clear
+              Clear selection
             </button>
           ) : null}
         </div>
@@ -292,9 +288,9 @@ export default function BookingPanel({
   }
 
   return (
-    <aside className="sidebar">
+    <aside className="booking-sidebar">
       {mainCard}
-      <SoldAndBoughtSummary
+      <ShowStatusCard
         soldSeats={soldSeats}
         myShowBookings={myShowBookings}
         onOpenTickets={onOpenTickets}

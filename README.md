@@ -1,23 +1,21 @@
-# Concert Booking Platform (Phase 3)
+# Encore — Concert Booking Platform
 
-A multi-concert ticket booking platform built with React, Vite, Express, Node.js 22 LTS, and PostgreSQL (Neon). Guests can discover upcoming and featured concerts, search and filter by city, genre, and date, inspect venue/show schedules, and browse show-specific interactive seat maps. Authenticated customers can hold up to six seats per show (one active hold per customer per show), complete simulated checkout with decline/retry handling, and view printable/downloadable digital tickets with unique booking references and ticket IDs. Administrators manage concerts, venues, shows, pricing tiers, seat inventory, and bookings from a dedicated role-gated dashboard.
+A full-stack multi-concert ticket booking platform built with React, Vite, JavaScript, Express, Node.js 22 LTS, and PostgreSQL (Neon). Guests can discover featured and upcoming concerts, filter by city, genre, and date, inspect venue/show schedules, and browse zoomable, show-specific interactive seat maps with live SSE updates. Authenticated customers can hold up to six seats per show (one active hold per customer per show), complete clearly labeled simulated checkout with decline/retry handling, and view printable/downloadable digital passes with unique booking references and ticket codes. Administrators manage concerts, venues, shows, pricing tiers, seat inventory, and bookings from a dedicated sidebar dashboard with real-data occupancy and simulated revenue charts.
 
-The application runs as one Express process serving a same-origin React UI in JavaScript throughout. [neon.ts](neon.ts) configures PostgreSQL for the Neon CLI. Authentication runs directly in Express using Argon2id, database-backed sessions, and CSRF protection.
+## Quick Start
 
-## Quick start
+Use Node.js 22 LTS (`>=22.12 <23`), npm, and PostgreSQL.
 
-Use Node.js 22 LTS (22.12 or newer in the 22.x line), npm, and PostgreSQL. Select [.node-version](.node-version) if using a version manager.
-
-1. Create application and test databases on a local PostgreSQL server:
+1. Create local application and disposable test databases:
 
    ```sh
    createdb -h 127.0.0.1 -U postgres concert
    createdb -h 127.0.0.1 -U postgres concert_test
    ```
 
-2. For a new local setup, copy [.env.example](.env.example) to `.env` in the repository root and set local `DATABASE_URL` and `TEST_DATABASE_URL` values. If your checkout is already linked to Neon, preserve `.env` and use shell overrides for local runs.
+2. Copy [.env.example](.env.example) to `.env` in the repository root and set local `DATABASE_URL` and `TEST_DATABASE_URL` values. If your checkout is already linked to Neon, keep your environment files intact and pass shell overrides for local runs.
 
-3. Install dependencies, migrate, seed, build, and start:
+3. Install, migrate, seed, build, and start:
 
    ```sh
    npm ci --include=dev
@@ -27,13 +25,11 @@ Use Node.js 22 LTS (22.12 or newer in the 22.x line), npm, and PostgreSQL. Selec
    npm start
    ```
 
-Open [http://localhost:3000](http://localhost:3000). Browse concerts, open a concert to select a show and seats, sign up or log in to hold seats, pay through the clearly labeled simulated checkout, and visit **My Tickets**.
-
-For hot reload, run `npm run dev` (Express on port 3000, Vite on port 5173 proxying `/api`).
+Open [http://localhost:3000](http://localhost:3000). For local development with hot reload, run `npm run dev` (Express on port `3000`, Vite on port `5173` proxying `/api`).
 
 ## Seeded Catalog
 
-`npm run db:seed` (and server startup) idempotently seeds **6 fictional concerts**, **6 venues**, **7 shows**, and **1,220 seats** with original local SVG posters under `client/public/posters/`:
+`npm run db:seed` (and server startup) idempotently seeds **6 fictional concerts**, **6 venues**, **7 shows**, and **1,220 seats** with original `960×540` editorial SVG posters in `client/public/posters/`:
 
 | Concert | Artist | Genre | Venue & City | Shows / Seats |
 |---|---|---|---|---|
@@ -44,49 +40,18 @@ For hot reload, run `npm run dev` (Express on port 3000, Vite on port 5173 proxy
 | Desi Frequency Night | Karan Verma & The Bassline | Hip-Hop | Salt Lake Amphitheatre, Kolkata | 1 show, 160 seats (`8×20`) |
 | Starlight Acoustic Evening | Meera Krishnan | Pop | Kalakshetra Courtyard, Chennai | 1 show, 60 seats (`5×12`) |
 
-Re-running `npm run db:seed` uses `ON CONFLICT ... DO NOTHING` and checks for existing show pricing tiers before inserting defaults, so it never clears bookings, holds, blocks, or admin-edited prices.
+## Neon, Migrations & Security
 
-## Neon and Migrations
-
-The server reads root `.env` if present, otherwise `.env.local`. Shell variables take precedence.
-
-- `npm run db:migrate` applies pending numbered SQL files in a single transaction guarded by an advisory lock and records applied versions in `schema_migrations`.
-- Existing migrations `001_booking.sql` and `002_accounts.sql` are untouched.
-- [003_multi_concert.sql](server/migrations/003_multi_concert.sql) introduces `venues`, `events`, `shows`, and `pricing_tiers`, creates the default event/venue/show (`show_default`), migrates all pre-existing Phase 1 & Phase 2 seats, holds, and bookings into `show_default`, converts `seats` to composite primary key `(show_id, id)` and `bookings` uniqueness to `UNIQUE (show_id, seat_id)`, adds `BLOCKED` seat support, and backfills unique `booking_reference` and `ticket_code` values on historical paid holds and bookings.
-- Before applying `003_multi_concert.sql` to a live database, stop older writers so incompatible single-show inserts cannot race the migration.
-- Runtime queries use `DATABASE_URL`; CLI migrations prefer `DATABASE_URL_UNPOOLED`.
-
-## Configuration
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `DATABASE_URL` | Required | PostgreSQL connection URL for runtime queries |
-| `DATABASE_URL_UNPOOLED` | Same as `DATABASE_URL` | Direct PostgreSQL connection for CLI migrations |
-| `NEON_DNS_SERVERS` | System resolver | Optional comma-separated DNS resolver IPs for `*.neon.tech` |
-| `TEST_DATABASE_URL` | Required for tests | Separate local loopback database ending in `_test` |
-| `DATABASE_SSL_CA` | Node trust store | Optional PEM CA bundle path |
-| `PORT` | 3000 | Express listening port |
-| `HOLD_TTL_SECONDS` | 300 (`.env.example`: 120) | Temporary seat hold lifetime in seconds |
-| `MAX_SEATS_PER_HOLD` | 6 | Max seats per hold request |
-| `SEAT_ROWS`, `SEATS_PER_ROW` | 10, 50 | Seeded layout for `show_default` |
-| `SWEEP_INTERVAL_SECONDS` | 5 | Background expiry cleanup interval |
-| `RATE_LIMIT_WINDOW_SECONDS` | 10 | Rate limiter window |
-| `RATE_LIMIT_READ_MAX`, `RATE_LIMIT_WRITE_MAX` | 120, 20 | Read/write requests per IP and per account per window |
-| `NODE_ENV` | Development if unset | Set to `production` behind HTTPS |
-| `SESSION_SECRET` | Random in dev | Required 32+ byte random secret in production |
-| `SESSION_TTL_SECONDS` | 604800 | Fixed session lifetime (7 days) |
-| `AUTH_RATE_LIMIT_MAX` | 12 | Combined signup/login attempts per IP per minute |
-| `TRUST_PROXY_HOPS` | 0 | Trusted reverse proxy hop count |
-
-Generate a production secret with:
-
-```sh
-node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
-```
+- Existing migrations [001_booking.sql](server/migrations/001_booking.sql) and [002_accounts.sql](server/migrations/002_accounts.sql) are untouched.
+- [003_multi_concert.sql](server/migrations/003_multi_concert.sql) adds `venues`, `events`, `shows`, and `pricing_tiers`, creates `show_default`, migrates all existing Phase 1/2 inventory, holds, and bookings into `show_default`, scopes seat primary keys to `(show_id, id)` and booking uniqueness to `(show_id, seat_id)`, adds `BLOCKED` seat status, and backfills unique `booking_reference` and `ticket_code` identifiers.
+- Startup verifies `sessions`, `events`, `venues`, `shows`, `pricing_tiers`, `holds.show_id`, `holds.booking_reference`, `bookings.ticket_code`, and `seats.tier_id` exist and prints actionable error guidance without exposing credentials.
+- **Passwords:** Signup enforces **6–128 characters** (Argon2id hashing). For public deployments without MFA, consider raising the minimum to 12–15+ characters.
+- **Date filtering:** `GET /api/concerts?date=YYYY-MM-DD` validates actual UTC calendar dates (rejecting `2027-02-30`, `2027-02-29`, `1900-02-29`, `2027-13-01`, etc. with HTTP `400`).
+- **Pricing integrity:** Admin tier price updates lock all seats in the tier, reject updates if any live hold exists (`409 ACTIVE_HOLDS_EXIST`), update all eligible unsold seats including expired (unswept) holds, sync tier prices on hold creation and seat release/sweep, and preserve paid `bookings.price` history untouched.
 
 ## Admin Setup
 
-Public signup always creates a `customer`. To promote a verified user account:
+Public signup always creates a `customer`. Promote a verified account UUID using:
 
 ```sql
 SELECT id, full_name, email, role FROM users WHERE NOT archived;
@@ -96,48 +61,31 @@ SELECT id, full_name, email, role FROM users WHERE NOT archived;
 npm run admin:promote -- <verified-account-uuid>
 ```
 
-Promotion revokes all existing sessions for that account. Log in again to access `/admin` and `/api/admin/*`. Every admin endpoint validates the session and `role === 'admin'` on the server (and `X-CSRF-Token` on all mutations).
-
-## Key Routes
-
-### Frontend routes
-- `/` — Concert discovery homepage (featured/upcoming, search, city/genre/date filters)
-- `/concerts/:slug` (optional `?show=<showId>`) — Concert detail, show picker, live show-scoped seat map, checkout
-- `/tickets` — Authenticated **My Tickets** with digital tickets, print, and HTML download
-- `/admin` — Authenticated admin-only dashboard (Overview, Concerts, Venues, Shows & Inventory, Bookings)
-- `/login`, `/signup` — Auth views preserving guest concert return path and selected seats
-
-### API highlights
-- Discovery: `GET /api/concerts`, `GET /api/concerts/:idOrSlug`, `GET /api/venues`, `GET /api/shows/:showId`
-- Show-scoped seats & SSE: `GET /api/shows/:showId/seats`, `GET /api/shows/:showId/seats/suggest`, `GET /api/shows/:showId/events`
-- Backwards-compatible aliases (`show_default`): `GET /api/seats`, `GET /api/seats/suggest`, `GET /api/events`
-- Booking mutations (`Idempotency-Key` + `X-CSRF-Token`): `POST /api/shows/:showId/holds`, `POST /api/holds`, `POST /api/holds/:id/pay`, `DELETE /api/holds/:id`
-- Tickets: `GET /api/bookings/mine`, `GET /api/bookings/mine/:holdId`
-- Observability: `GET /api/health`, `GET /api/stats` (optional `?showId=`), `GET /api/metrics` (admin)
-- Admin (`/api/admin/*`, admin + CSRF on writes): overview, concerts CRUD/publish/cancel/archive, venues CRUD, shows create/edit, pricing tier updates, seat block/unblock/tier reassignment, show inventory, and searchable/filterable/paginated bookings.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for full request/response contracts, error codes, locking order, and database details.
+Promotion revokes existing sessions for that account. Sign in again to access `/admin` and `/api/admin/*`.
 
 ## Testing
 
-All test runners require a disposable local loopback PostgreSQL database ending in `_test` via `TEST_DATABASE_URL`. They isolate runs in a random schema, migrate, seed, test, and drop only that schema. **Never point tests at Neon.**
+All test scripts require `TEST_DATABASE_URL` pointing to a separate loopback PostgreSQL database ending in `_test`. Each run creates an isolated random schema, migrates, seeds, tests, and drops only that schema. **Never point tests at Neon.**
 
 ```sh
 npm test
 ```
 
-Individual commands:
-
-| Command | Coverage |
+| Script | Coverage |
 |---|---|
-| `npm run test:concurrency` | 19 adapted Phase 1/2 tests + 6 new Phase 3 integration tests (25 total) |
-| `npm run test:production` | Production `SESSION_SECRET`, Secure host-only cookie, `no-store`, admin gating, disabled reset, auth rate limiting |
+| `npm run test:concurrency` | 26 PostgreSQL integration tests (original 19 adapted incl. `SAVEPOINT`-safe migration test + 7 multi-concert/RBAC/SSE/date/stale-pricing regression tests) |
+| `npm run test:production` | Required `SESSION_SECRET`, Secure host-only cookies, `no-store`, admin gating, disabled reset, auth IP rate limits |
 | `npm run build` | Production Vite build |
-| `npm run test:browser` | Playwright end-to-end customer & admin flows (discovery, filters, guest selection across login, simultaneous holds, SSE, mock payment fail/retry, My Tickets, RBAC, cross-tab logout, admin dashboard) |
+| `npm run test:browser` | Playwright end-to-end customer & admin flows across desktop (`1366px`) and mobile (`360px`) viewports (discovery, city filter, guest seat preservation through login, simultaneous holds, SSE, mock payment failure + retry, My Tickets, RBAC denial, cross-tab logout, admin overview/bookings/venues) |
 
-## Limitations & Next Steps (Phase 4)
+## Design System & Superseded Assets
 
-- Payments remain **simulated** locally; no real payment gateway or card collection is implemented.
-- Seat caches, SSE streams, rate limits, metrics, and the expiry sweeper are process-local (single Express instance). Horizontal scaling requires Redis/pub-sub coordination.
-- UI uses functional styling extending Phase 2; the full visual redesign is reserved for Phase 4.
-- Original SVG posters live locally in `client/public/posters/`; no external CDN assets are required.
+The Encore UI uses a unified dark charcoal token system across [tokens.css](client/src/tokens.css), [components.css](client/src/components.css), [pages.css](client/src/pages.css), and [ui.jsx](client/src/components/ui.jsx). Digital tickets display authentic unique `TKT-...` ticket codes on perforated stubs rather than decorative fake QR patterns.
+
+After the redesign, the old Phase 2/3 stylesheets (`client/src/styles.css`, `client/src/account.css`, `client/src/phase3.css`) are no longer imported anywhere and can be safely deleted.
+
+## Limitations
+
+- Payments are simulated locally; no real payment gateway or card collection is implemented.
+- Seat caches, SSE streams, rate limits, latency metrics, and expiry cleanup run in a single Express process (no Redis or microservices).
+- Changes are not deployed or pushed automatically.

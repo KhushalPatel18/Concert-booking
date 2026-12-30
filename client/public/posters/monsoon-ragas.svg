@@ -1,24 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" role="img" aria-label="Monsoon Ragas concert artwork">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-label="Monsoon Ragas concert artwork">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1e1b4b"/>
-      <stop offset="55%" stop-color="#4c1d95"/>
-      <stop offset="100%" stop-color="#d97706"/>
+      <stop offset="0%" stop-color="#0d0c11"/>
+      <stop offset="55%" stop-color="#1d181e"/>
+      <stop offset="100%" stop-color="#35251a"/>
     </linearGradient>
+    <radialGradient id="glow" cx="76%" cy="40%" r="48%">
+      <stop offset="0%" stop-color="#d49557" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#0d0c11" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" stitchTiles="stitch"/><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.035 0"/></filter>
   </defs>
-  <rect width="640" height="360" fill="url(#bg)"/>
-  <g stroke="#fde68a" stroke-opacity="0.35" stroke-width="1.5">
-    <line x1="420" y1="0" x2="360" y2="360"/>
-    <line x1="465" y1="0" x2="405" y2="360"/>
-    <line x1="510" y1="0" x2="450" y2="360"/>
-    <line x1="555" y1="0" x2="495" y2="360"/>
-    <line x1="600" y1="0" x2="540" y2="360"/>
+  <rect width="960" height="540" fill="url(#bg)"/>
+  <rect width="960" height="540" fill="url(#glow)"/>
+  <g stroke="#f5d5a8" stroke-opacity="0.18" stroke-width="1">
+    <line x1="620" y1="0" x2="540" y2="540"/><line x1="665" y1="0" x2="585" y2="540"/>
+    <line x1="710" y1="0" x2="630" y2="540"/><line x1="755" y1="0" x2="675" y2="540"/>
+    <line x1="800" y1="0" x2="720" y2="540"/><line x1="845" y1="0" x2="765" y2="540"/>
   </g>
-  <circle cx="510" cy="145" r="78" fill="#fbbf24" fill-opacity="0.18"/>
-  <circle cx="510" cy="145" r="46" fill="none" stroke="#fde68a" stroke-width="2" stroke-opacity="0.65"/>
-  <rect y="275" width="640" height="85" fill="#0f0c29" fill-opacity="0.6"/>
-  <text x="36" y="76" fill="#fde68a" font-family="system-ui, sans-serif" font-size="14" font-weight="700" letter-spacing="4">CLASSICAL FUSION</text>
-  <text x="36" y="150" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="42" font-weight="800">Monsoon Ragas</text>
-  <text x="36" y="188" fill="#f3e8ff" font-family="system-ui, sans-serif" font-size="20" font-weight="500">Ananya Rao Collective</text>
-  <text x="36" y="324" fill="#fcd34d" font-family="system-ui, sans-serif" font-size="14" font-weight="600" letter-spacing="2">CHOWDIAH HALL · BENGALURU</text>
+  <path d="M520 540 C560 320, 790 320, 860 540" fill="none" stroke="#f5d5a8" stroke-opacity="0.22" stroke-width="1.5"/>
+  <path d="M575 540 C605 375, 765 375, 815 540" fill="none" stroke="#e86a33" stroke-opacity="0.32" stroke-width="1.5"/>
+  <circle cx="712" cy="210" r="96" fill="none" stroke="#f5d5a8" stroke-opacity="0.24" stroke-width="1"/>
+  <circle cx="712" cy="210" r="52" fill="#d49557" fill-opacity="0.14"/>
+  <rect y="405" width="960" height="135" fill="#08080a" fill-opacity="0.68"/>
+  <rect width="960" height="540" filter="url(#grain)"/>
+  <line x1="56" y1="78" x2="112" y2="78" stroke="#e86a33" stroke-width="2"/>
+  <text x="128" y="83" fill="#f5f2eb" fill-opacity="0.78" font-family="system-ui, sans-serif" font-size="13" font-weight="600" letter-spacing="4">CLASSICAL FUSION · BENGALURU</text>
+  <text x="56" y="182" fill="#f5f2eb" font-family="Georgia, serif" font-size="76" font-weight="400" letter-spacing="-1">Monsoon Ragas</text>
+  <text x="58" y="232" fill="#a1a1aa" font-family="system-ui, sans-serif" font-size="22" font-weight="400">Ananya Rao Collective</text>
+  <text x="56" y="486" fill="#f5f2eb" fill-opacity="0.55" font-family="system-ui, sans-serif" font-size="13" font-weight="600" letter-spacing="3">CHOWDIAH SYMPHONY HALL · 2 SHOWS</text>
 </svg>
