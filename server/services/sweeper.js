@@ -1,5 +1,6 @@
 const config = require('../config');
 const db = require('../db');
+const { bumpVersion } = require('./events');
 
 const findExpiredHoldsStmt = db.prepare(`
   SELECT id
@@ -41,7 +42,11 @@ function sweepOnce() {
     return expiredHolds.length;
   });
 
-  return tx.immediate();
+  const released = tx.immediate();
+  if (released > 0) {
+    bumpVersion();
+  }
+  return released;
 }
 
 function startSweeper(intervalMs = config.SWEEP_INTERVAL_SECONDS * 1000) {

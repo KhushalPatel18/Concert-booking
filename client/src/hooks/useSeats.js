@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchSeats } from '../api.js';
 
-const POLL_INTERVAL_MS = 2000;
+const FALLBACK_POLL_INTERVAL_MS = 10_000;
 
 /**
- * Polls GET /api/seats every 2s while the tab is visible, tracks the server clock offset
- * (serverTime - Date.now()), ignores out-of-order responses, and prevents overlapping polls.
+ * Keeps seat availability fresh via SSE (/api/events) with a 10s fallback poll when
+ * the tab is visible. Tracks server clock offset (serverTime - Date.now()), ignores
+ * out-of-order responses, and cleans up EventSource connections on hide/unmount.
  */
 export function useSeats(userId) {
   const [seats, setSeats] = useState([]);
   const [clockOffset, setClockOffset] = useState(0);
-  const [isLive, setIsLive] = useState(true);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [lastPollOk, setLastPollOk] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
 
   const requestSeqRef = useRef(0);
@@ -24,7 +26,6 @@ export function useSeats(userId) {
       if (!force) {
         return;
       }
-      // Abort an older poll when user switches or an explicit immediate refresh is requested.
       abortRef.current?.abort();
     }
 
@@ -36,24 +37,22 @@ export function useSeats(userId) {
 
     try {
       const data = await fetchSeats(targetUser, controller.signal);
-      // Ignore stale or out-of-order responses (or responses for a previous user).
       if (seq !== requestSeqRef.current || targetUser !== userIdRef.current) {
         return;
       }
 
       if (typeof data.serverTime === 'number') {
-        // Positive offset means server clock is ahead of client clock.
         setClockOffset(data.serverTime - Date.now());
       }
       setSeats(Array.isArray(data.seats) ? data.seats : []);
-      setIsLive(true);
+      setLastPollOk(true);
       setIsLoading(false);
     } catch (err) {
       if (err.name === 'AbortError') {
         return;
       }
       if (seq === requestSeqRef.current) {
-        setIsLive(false);
+        setLastPollOk(false);
         setIsLoading(false);
       }
     } finally {
@@ -67,8 +66,40 @@ export function useSeats(userId) {
     pollOnce({ force: true });
 
     let timerId = null;
+    let eventSource = null;
 
-    function startPolling() {
+    function connectSse() {
+      if (eventSource !== null || typeof EventSource === 'undefined') {
+        return;
+      }
+      eventSource = new EventSource('/api/events');
+      eventSource.onopen = () => {
+        setSseConnected(true);
+      };
+      eventSource.onmessage = (evt) => {
+        setSseConnected(true);
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg && msg.type === 'seats-changed') {
+            pollOnce({ force: true });
+          }
+        } catch {
+          // Ignore malformed event payloads.
+        }
+      };
+      eventSource.onerror = () => {
+        setSseConnected(false);
+      };
+    }
+
+    function disconnectSse() {
+      if (eventSource !== null) {
+        eventSource.close();
+        eventSource = null;
+      }
+    }
+
+    function startFallbackPolling() {
       if (timerId !== null) {
         return;
       }
@@ -76,10 +107,10 @@ export function useSeats(userId) {
         if (document.visibilityState === 'visible') {
           pollOnce();
         }
-      }, POLL_INTERVAL_MS);
+      }, FALLBACK_POLL_INTERVAL_MS);
     }
 
-    function stopPolling() {
+    function stopFallbackPolling() {
       if (timerId !== null) {
         clearInterval(timerId);
         timerId = null;
@@ -89,19 +120,23 @@ export function useSeats(userId) {
     function handleVisibilityChange() {
       if (document.visibilityState === 'visible') {
         pollOnce({ force: true });
-        startPolling();
+        connectSse();
+        startFallbackPolling();
       } else {
-        stopPolling();
+        disconnectSse();
+        stopFallbackPolling();
       }
     }
 
     if (document.visibilityState === 'visible') {
-      startPolling();
+      connectSse();
+      startFallbackPolling();
     }
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
-      stopPolling();
+      disconnectSse();
+      stopFallbackPolling();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       abortRef.current?.abort();
       inFlightRef.current = false;
@@ -113,7 +148,7 @@ export function useSeats(userId) {
   return {
     seats,
     clockOffset,
-    isLive,
+    isLive: sseConnected && lastPollOk,
     isLoading,
     refetchNow,
   };

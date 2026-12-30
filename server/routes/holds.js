@@ -1,6 +1,7 @@
 const express = require('express');
 const { requireUser } = require('../middleware/user');
 const { runIdempotent } = require('../services/idempotency');
+const { bumpVersion } = require('../services/events');
 const {
   validateHoldInput,
   validatePayInput,
@@ -24,6 +25,9 @@ router.post('/', requireUser, (req, res) => {
     () => createHoldInTx(req.userId, req.body.seatIds),
     { validate: (r) => validateHoldInput(r.body) }
   );
+  if (!result.replay && result.status === 201) {
+    bumpVersion();
+  }
   return sendIdempotentResult(res, result);
 });
 
@@ -36,11 +40,17 @@ router.post('/:id/pay', requireUser, (req, res) => {
     },
     { validate: (r) => validatePayInput(r.body) }
   );
+  if (!result.replay && (result.status === 200 || result.status === 410)) {
+    bumpVersion();
+  }
   return sendIdempotentResult(res, result);
 });
 
 router.delete('/:id', requireUser, (req, res) => {
   const result = runIdempotent(req, () => releaseHoldInTx(req.userId, req.params.id));
+  if (!result.replay && result.status === 200) {
+    bumpVersion();
+  }
   return sendIdempotentResult(res, result);
 });
 

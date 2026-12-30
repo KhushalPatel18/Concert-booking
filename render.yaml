@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: concert-seat-booking
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: DB_PATH
+        value: /tmp/seats.db
+      - key: HOLD_TTL_SECONDS
+        value: 120
+      - key: MAX_SEATS_PER_HOLD
+        value: 6

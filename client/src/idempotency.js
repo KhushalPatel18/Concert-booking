@@ -76,3 +76,7 @@ export function clearPendingKeysForUser(userId) {
     }
   }
 }
+
+export function clearAllPendingKeys() {
+  pendingKeys.clear();
+}

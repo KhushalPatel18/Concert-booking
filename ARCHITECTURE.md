@@ -30,11 +30,16 @@ All endpoints accept and return JSON. User-scoped and mutating endpoints identif
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/health` | Liveness check |
-| `GET` | `/api/seats` | All seats with status (expired holds count as available) |
+| `GET` | `/api/events` | Server-Sent Events stream (`seats-changed` + 25s heartbeat) |
+| `GET` | `/api/seats` | Cached seat map with ETag / `If-None-Match` (304) and per-user `mine` |
+| `GET` | `/api/seats/suggest` | Suggest `N` best adjacent available seats (`count=1..6`) |
 | `POST` | `/api/holds` | Hold up to `MAX_SEATS_PER_HOLD` seats atomically |
 | `POST` | `/api/holds/:id/pay` | Pay for a hold (mock payment); creates bookings |
 | `DELETE` | `/api/holds/:id` | Release a hold |
+| `GET` | `/api/bookings/mine` | Paid bookings for `X-User-Id`, grouped by hold |
 | `GET` | `/api/stats` | Counts plus integrity check (`ok: true/false`) |
+| `GET` | `/api/metrics` | Request counts, 409/410 counters, 5m p50/p99 latency, SSE count, oversell |
+| `POST` | `/api/reset` | Clears all bookings, holds, and idempotency keys, resetting all seats to `AVAILABLE` |
 
 ---
 
@@ -59,29 +64,56 @@ Liveness check for the API server.
 
 ### `GET /api/seats`
 
-Returns all 500 seats and their current effective status (`AVAILABLE`, `HELD`, or `SOLD`). Expired holds are reported as `AVAILABLE` based on server time.
+Returns all 500 seats and their current effective status (`AVAILABLE`, `HELD`, or `SOLD`). Expired holds are reported as `AVAILABLE` based on server time. The shared seat map is cached in memory per monotonic state `version` and invalidated no later than the earliest active hold's `expires_at`; `ETag` and `If-None-Match` (`304 Not Modified`) are supported per `X-User-Id` projection.
 
-- **Headers**: Optional `X-User-Id` (`user1`..`user5`) if displaying user-owned hold indicators
+- **Headers**: Optional `X-User-Id` (`user1`..`user5`) if displaying user-owned hold indicators; optional `If-None-Match`
 - **Request body**: None
-- **Success response (`200 OK`)**:
+- **Success response (`200 OK` or `304 Not Modified`)**:
   ```json
   {
+    "serverTime": 1765267200000,
     "seats": [
       {
         "id": "A1",
         "row": "A",
         "number": 1,
+        "pricePaise": 500000,
         "status": "AVAILABLE",
-        "holdId": null,
-        "heldBy": null,
-        "expiresAt": null
+        "mine": false
       }
-    ],
-    "serverTime": "2026-12-09T07:25:05.000Z"
+    ]
   }
   ```
 - **Error codes**:
+  - `429 RATE_LIMITED`
   - `500 INTERNAL_ERROR`
+
+---
+
+### `GET /api/seats/suggest?count=N`
+
+Finds the best block of `N` (`1..MAX_SEATS_PER_HOLD`) adjacent `AVAILABLE` seats in a single row, ranked closest to the middle row and row center.
+
+- **Headers**: None required
+- **Success response (`200 OK`)**:
+  ```json
+  {
+    "seatIds": ["E24", "E25", "E26"],
+    "row": "E",
+    "totalPaise": 900000
+  }
+  ```
+- **Error codes**:
+  - `400 VALIDATION_ERROR` (invalid `count`)
+  - `404 NOT_FOUND` (no `N` adjacent available seats)
+  - `429 RATE_LIMITED`
+  - `500 INTERNAL_ERROR`
+
+---
+
+### `GET /api/events`
+
+Server-Sent Events stream (`text/event-stream`). Emits `data: {"type":"seats-changed","version":N}` whenever a hold, pay, release, or sweep mutates seat state, plus `: heartbeat` comments every 25 seconds.
 
 ---
 
@@ -186,6 +218,36 @@ Releases an active hold owned by the caller so its seats immediately return to `
 
 ---
 
+### `GET /api/bookings/mine`
+
+Returns confirmed bookings for the requesting `X-User-Id`, grouped by hold.
+
+- **Headers**: Required `X-User-Id` (`user1`..`user5`)
+- **Success response (`200 OK`)**:
+  ```json
+  {
+    "bookings": [
+      {
+        "holdId": "hold_abc123",
+        "seatIds": ["A1", "A2"],
+        "seats": [
+          { "id": "A1", "row": "A", "number": 1, "pricePaise": 500000 },
+          { "id": "A2", "row": "A", "number": 2, "pricePaise": 500000 }
+        ],
+        "totalPaise": 1000000,
+        "paymentReference": "pay_...",
+        "createdAt": 1765267200000
+      }
+    ]
+  }
+  ```
+- **Error codes**:
+  - `400 MISSING_USER`
+  - `429 RATE_LIMITED`
+  - `500 INTERNAL_ERROR`
+
+---
+
 ### `GET /api/stats`
 
 Returns aggregate seat/hold/booking counts and an integrity check confirming invariants hold (for example, `available + held + sold === 500` and no seat has multiple bookings).
@@ -195,16 +257,26 @@ Returns aggregate seat/hold/booking counts and an integrity check confirming inv
 - **Success response (`200 OK`)**:
   ```json
   {
-    "totalSeats": 500,
-    "available": 498,
-    "held": 2,
-    "sold": 0,
-    "activeHolds": 1,
-    "bookings": 0,
-    "ok": true
+    "ok": true,
+    "serverTime": 1765267200000,
+    "seats": { "total": 500, "available": 498, "held": 2, "sold": 0 },
+    "holds": { "active": 1, "paid": 0, "cancelled": 0, "expired": 0 },
+    "bookings": { "count": 0, "revenuePaise": 0 },
+    "violations": []
   }
   ```
 - **Error codes**:
+  - `429 RATE_LIMITED`
+  - `500 INTERNAL_ERROR`
+
+---
+
+### `GET /api/metrics`
+
+Returns in-memory observability counters (requests by status class, hold attempts and 409 conflicts, 410 expired pay attempts, rolling 5-minute p50/p99 latency for hold and pay, active SSE client count, and `oversell` derived from the DB integrity check).
+
+- **Error codes**:
+  - `429 RATE_LIMITED`
   - `500 INTERNAL_ERROR`
 
 ## d) Error codes
@@ -232,6 +304,7 @@ All errors use the following JSON envelope:
 | 409 | `HOLD_ALREADY_PAID` | Hold was already paid |
 | 410 | `HOLD_EXPIRED` | Hold expired (server-time check) |
 | 422 | `IDEMPOTENCY_KEY_REUSED` | Same key sent with a different request body |
+| 429 | `RATE_LIMITED` | Per user+IP rate limit exceeded (`Retry-After` header set) |
 | 500 | `INTERNAL_ERROR` | Unexpected failure |
 
 ## e) Idempotency rules
@@ -256,3 +329,4 @@ The database layer (SQLite, implemented in a later phase) will use the following
 ### Configuration values
 - **`HOLD_TTL_SECONDS`**: Lifetime (in seconds) of a seat hold before it expires.
 - **`MAX_SEATS_PER_HOLD`**: Maximum number of seats a single hold request may reserve at once.
+- **`RATE_LIMIT_WINDOW_SECONDS` / `RATE_LIMIT_READ_MAX` / `RATE_LIMIT_WRITE_MAX`**: Sliding/fixed window rate-limit controls (`10s`, `120` reads, `20` writes per `userId + IP`).

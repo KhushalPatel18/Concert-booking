@@ -169,7 +169,7 @@ function createClient(baseUrl) {
     return api('GET', '/api/stats');
   }
 
-  return { api, hold, pay, cancel, getSeats, getStats };
+  return { baseUrl, api, hold, pay, cancel, getSeats, getStats };
 }
 
 function createTestRunner() {
@@ -731,6 +731,84 @@ async function testFinalIntegrity(client, dbPath, state, check) {
   return `${stats.bookings.count} bookings verified, 0 violations`;
 }
 
+/**
+ * Test 7: 500 parallel GETs return consistent cached data and ETag; expired hold is never shown HELD.
+ * Invariant: version+expiry-bounded seat cache never serves stale HELD state after expiry.
+ */
+async function testSeatMapCacheAndETag(client, allSeats, check) {
+  const targetSeat = allSeats[450].id; // J1
+
+  const holdRes = await client.hold('user1', [targetSeat]);
+  check(holdRes.status === 201, `hold on ${targetSeat} returns 201`, 201, holdRes.status);
+
+  const firstGet = await client.getSeats('user2');
+  check(firstGet.status === 200, 'initial GET /api/seats returns 200', 200, firstGet.status);
+  const etag = firstGet.headers.get('etag');
+  check(Boolean(etag), 'GET /api/seats returns an ETag header', true, Boolean(etag));
+
+  const conditionalGet = await client.api('GET', '/api/seats', {
+    user: 'user2',
+    body: undefined,
+  });
+  check(conditionalGet.status === 200, 'unconditional GET returns 200', 200, conditionalGet.status);
+
+  // Explicit If-None-Match check -> 304 Not Modified.
+  const baseUrl = client.baseUrl;
+  const notModifiedRes = await fetch(`${baseUrl}/api/seats`, {
+    headers: { 'X-User-Id': 'user2', 'If-None-Match': etag },
+  });
+  check(notModifiedRes.status === 304, 'If-None-Match returns 304', 304, notModifiedRes.status);
+
+  // 500 parallel GET /api/seats requests must all see identical ETag and HELD status for J1.
+  const parallelGets = await Promise.all(
+    Array.from({ length: 500 }, () => client.getSeats('user2'))
+  );
+
+  const etags = new Set();
+  const payloads = new Set();
+  let non200 = 0;
+
+  for (const res of parallelGets) {
+    if (res.status !== 200) {
+      non200 += 1;
+      continue;
+    }
+    etags.add(res.headers.get('etag'));
+    payloads.add(JSON.stringify(res.body.seats));
+  }
+
+  check(non200 === 0, 'all 500 parallel GETs return 200', 0, non200);
+  check(etags.size === 1 && etags.has(etag), 'all 500 parallel GETs share identical ETag', [etag], [...etags]);
+  check(payloads.size === 1, 'all 500 parallel GETs return identical seats payload', 1, payloads.size);
+
+  // Wait past expiry (before sweeper tick) and verify cache invalidates immediately.
+  const waitMs = Math.max(0, holdRes.body.expiresAt - holdRes.body.serverTime + 300);
+  await sleep(waitMs);
+
+  const afterExpiryRes = await fetch(`${baseUrl}/api/seats`, {
+    headers: { 'X-User-Id': 'user2', 'If-None-Match': etag },
+  });
+  check(
+    afterExpiryRes.status === 200,
+    'after expiry, old ETag does not return 304',
+    200,
+    afterExpiryRes.status
+  );
+  const newEtag = afterExpiryRes.headers.get('etag');
+  check(newEtag && newEtag !== etag, 'after expiry, ETag changes', `!= ${etag}`, newEtag);
+
+  const afterBody = await afterExpiryRes.json();
+  const seatAfter = afterBody.seats.find((s) => s.id === targetSeat);
+  check(
+    seatAfter && seatAfter.status === 'AVAILABLE',
+    `expired hold on ${targetSeat} is immediately AVAILABLE through cache`,
+    'AVAILABLE',
+    seatAfter?.status
+  );
+
+  return '500 parallel GETs consistent, 304 ETag + expiry invalidation verified';
+}
+
 async function main() {
   const seed = Number.parseInt(process.env.TEST_SEED || '', 10) || (Date.now() % 1000000);
   const rng = createRng(seed);
@@ -766,6 +844,9 @@ async function main() {
         PORT: String(port),
         DB_PATH: dbPath,
         HOLD_TTL_SECONDS: String(HOLD_TTL_SECONDS),
+        // Raise rate limits for the stress suite (200 parallel writes + 500 parallel reads).
+        RATE_LIMIT_READ_MAX: '5000',
+        RATE_LIMIT_WRITE_MAX: '5000',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -799,45 +880,51 @@ async function main() {
     const state = { soldSeatsCount: 0 };
     const results = [];
 
+    const totalTests = 7;
     results.push(
-      await runner.runTest(1, 6, '200 concurrent holds on one seat', (check) =>
+      await runner.runTest(1, totalTests, '200 concurrent holds on one seat', (check) =>
         testSingleSeatContention(client, allSeats, check)
       )
     );
     results.push(
-      await runner.runTest(2, 6, 'Overlapping multi-seat holds', (check) =>
+      await runner.runTest(2, totalTests, 'Overlapping multi-seat holds', (check) =>
         testOverlappingMultiSeatHolds(client, allSeats, rng, check)
       )
     );
     results.push(
-      await runner.runTest(3, 6, 'Expiry frees seat and 410 on pay', (check) =>
+      await runner.runTest(3, totalTests, 'Expiry frees seat and 410 on pay', (check) =>
         testExpiryAndSweeper(client, allSeats, state, check)
       )
     );
     results.push(
-      await runner.runTest(4, 6, 'Parallel idempotency key (20x)', (check) =>
+      await runner.runTest(4, totalTests, 'Parallel idempotency key (20x)', (check) =>
         testParallelIdempotency(client, allSeats, state, check)
       )
     );
     results.push(
-      await runner.runTest(5, 6, 'Double pay & ownership checks', (check) =>
+      await runner.runTest(5, totalTests, 'Double pay & ownership checks', (check) =>
         testDoublePayAndOwnership(client, allSeats, state, check)
       )
     );
     results.push(
-      await runner.runTest(6, 6, 'Final integrity check', (check) =>
+      await runner.runTest(6, totalTests, 'Final integrity check', (check) =>
         testFinalIntegrity(client, dbPath, state, check)
+      )
+    );
+    results.push(
+      await runner.runTest(7, totalTests, '500 parallel GETs, ETag & cache expiry', (check) =>
+        testSeatMapCacheAndETag(client, allSeats, check)
       )
     );
 
     const passCount = results.filter(Boolean).length;
     runner.log('');
-    runner.log(`${passCount}/6 passed`);
+    runner.log(`${passCount}/${totalTests} passed`);
 
     fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
     fs.writeFileSync(REPORT_PATH, runner.getPlainReport(), 'utf8');
 
-    allPassed = passCount === 6;
+    allPassed = passCount === totalTests;
   } finally {
     await cleanup();
   }

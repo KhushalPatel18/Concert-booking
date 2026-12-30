@@ -1,5 +1,9 @@
 # Concert Seat Booking
 
+**Live demo:** <PASTE_RENDER_URL_HERE>
+
+Demo data resets whenever the service restarts or spins down (SQLite lives on ephemeral storage). The free instance sleeps after about 15 minutes of inactivity, so the first request after that may take around a minute.
+
 A concert ticket booking system for a 500-seat venue (10 rows x 50 seats) built to stay consistent under concurrent load. Users pick seats, place a time-limited hold while paying, and unpaid holds expire back to inventory. The core guarantee is strict: a seat can never be sold to two people, and nobody pays for a seat they do not get.
 
 ## Quick start
@@ -25,6 +29,9 @@ For local development with hot reload, run `npm run dev` (Vite UI on `http://loc
 | `SEAT_ROWS` | `10` | — | Number of rows seeded (`A`–`J`) |
 | `SEATS_PER_ROW` | `50` | — | Seats per row (`1`–`50`) |
 | `SWEEP_INTERVAL_SECONDS` | `5` | — | Background expiry sweeper interval |
+| `RATE_LIMIT_WINDOW_SECONDS` | `10` | — | Rate limiter window in seconds |
+| `RATE_LIMIT_READ_MAX` | `120` | — | Max read requests per window (`userId + IP`) |
+| `RATE_LIMIT_WRITE_MAX` | `20` | — | Max mutating requests per window (`userId + IP`) |
 
 ## Screenshot
 
@@ -46,6 +53,15 @@ Mutating endpoints require an `Idempotency-Key` header, scoped by `(user_id, key
 
 ### Concurrency
 SQLite runs in WAL mode with `foreign_keys = ON` and `busy_timeout = 5000`. All state-changing paths use `better-sqlite3`'s `.immediate()` transactions so the write lock is acquired before reading seat or hold state—check and write never separate across queries. Even if a bug bypassed application checks, `bookings.seat_id` has a database `UNIQUE` constraint as the final defence against double-selling.
+
+### Live updates, caching, and ETag
+Clients subscribe to `GET /api/events` (SSE) for `seats-changed` events whenever a hold, pay, release, or sweep mutates state (with a 25s heartbeat comment and a 10s fallback poll in the UI). On the server, `GET /api/seats` caches the shared computed seat map by monotonic state `version` and invalidates no later than the earliest active `expires_at`, then layers per-user `mine` fields and returns an `ETag` supporting `If-None-Match` (`304 Not Modified`).
+
+### Price tiers and smart seat finder
+Rows are seeded with three integer paise tiers (`A`–`B` = `500000` Premium, `C`–`E` = `300000` Standard, `F`–`J` = `150000` Economy), and the UI derives tiers directly from each seat's `pricePaise` column with a per-tier breakdown in the booking panel. `GET /api/seats/suggest?count=N` locates the closest contiguous available block to the center of the middle rows without holding it.
+
+### Rate limiting and metrics
+An in-memory fixed-window limiter (`server/middleware/rateLimit.js`) enforces `RATE_LIMIT_READ_MAX` (120) reads and `RATE_LIMIT_WRITE_MAX` (20) mutations per `RATE_LIMIT_WINDOW_SECONDS` (10s) keyed by `X-User-Id + IP`, returning `429 RATE_LIMITED` with `Retry-After` (the concurrency suite overrides both to `5000` on its spawned server so 200-way write and 500-way read stress tests do not trip it). `GET /api/metrics` exposes status-class counts, 409/410 counters, 5-minute p50/p99 hold and pay latencies, active SSE clients, and `oversell`.
 
 ### Mock payment
 `server/services/payments.js` runs a synchronous mock payment inside the `POST /api/holds/:id/pay` transaction after verifying ownership and expiry. Passing `{"simulate":"fail"}` returns `402 PAYMENT_FAILED` while leaving the hold `ACTIVE` so the user can retry before expiry. A real payment gateway cannot sit inside a database transaction (holding a SQLite write lock across network I/O stalls writers and risks split-brain on timeout) and would instead use a two-phase flow.
@@ -107,7 +123,33 @@ BASE_URL="http://localhost:3000"
    curl -s "$BASE_URL/api/stats"
    # {"ok":true,"serverTime":1765267210000,"seats":{"total":500,"available":498,"held":0,"sold":2},"holds":{"active":0,"paid":1,"cancelled":0,"expired":0},"bookings":{"count":2,"revenuePaise":1000000},"violations":[]}
    ```
-   Errors: `500 INTERNAL_ERROR`.
+   Errors: `429 RATE_LIMITED`, `500 INTERNAL_ERROR`.
+
+7. **Suggest best N adjacent seats (`GET /api/seats/suggest?count=4`)**
+   ```bash
+   curl -s "$BASE_URL/api/seats/suggest?count=4"
+   # {"seatIds":["E24","E25","E26","E27"],"row":"E","totalPaise":1200000}
+   ```
+   Errors: `400 VALIDATION_ERROR`, `404 NOT_FOUND`, `429 RATE_LIMITED`, `500 INTERNAL_ERROR`.
+
+8. **My paid bookings (`GET /api/bookings/mine`)**
+   ```bash
+   curl -s -H "X-User-Id: user1" "$BASE_URL/api/bookings/mine"
+   # {"bookings":[{"holdId":"hold_...","seatIds":["A1","A2"],"totalPaise":1000000,"paymentReference":"pay_...","createdAt":1765267205000}]}
+   ```
+   Errors: `400 MISSING_USER`, `429 RATE_LIMITED`, `500 INTERNAL_ERROR`.
+
+9. **Live SSE events (`GET /api/events`) and metrics (`GET /api/metrics`)**
+   ```bash
+   curl -N "$BASE_URL/api/events"
+   curl -s "$BASE_URL/api/metrics"
+   ```
+
+10. **Reset all seats to unsold (`POST /api/reset`)**
+    ```bash
+    curl -s -X POST "$BASE_URL/api/reset"
+    # {"ok":true,"seats":500}
+    ```
 
 ## Error codes
 
@@ -125,6 +167,7 @@ All errors return `{ "error": { "code": "...", "message": "..." } }`:
 | 409 | `HOLD_ALREADY_PAID` | Hold was already paid |
 | 410 | `HOLD_EXPIRED` | Hold expired (server-time check) |
 | 422 | `IDEMPOTENCY_KEY_REUSED` | Same key sent with a different request body |
+| 429 | `RATE_LIMITED` | Rate limit exceeded (`Retry-After` header set) |
 | 500 | `INTERNAL_ERROR` | Unexpected failure |
 
 ## Testing
@@ -135,13 +178,14 @@ Run the self-contained concurrency suite against an isolated temporary SQLite da
 npm test
 ```
 
-What the 6 tests prove:
-- `[1/6]` 200 concurrent holds on one seat: exactly 1 wins (`201`) and 199 receive `409 SEAT_TAKEN`.
-- `[2/6]` 100 overlapping multi-seat holds (3–6 seats from a 12-seat pool): pairwise disjoint winners and zero partial locks.
-- `[3/6]` Expiry frees seats immediately on read/hold before the 5s sweeper, expired pay returns `410 HOLD_EXPIRED`, and the sweeper cleans up stale holds.
-- `[4/6]` 20 parallel identical holds and pays with the same `Idempotency-Key` produce 1 booking and 19 `Idempotent-Replay: true` responses, plus `422` on body mismatch.
-- `[5/6]` Sequential and 10-way parallel double pay return `409 HOLD_ALREADY_PAID`, and non-owner pay returns `403 NOT_HOLD_OWNER`.
-- `[6/6]` `/api/stats` reports `ok: true` with 0 violations, matches the test harness's independent sold count, and read-only SQLite inspection confirms the `UNIQUE` index on `bookings.seat_id`.
+What the 7 tests prove:
+- `[1/7]` 200 concurrent holds on one seat: exactly 1 wins (`201`) and 199 receive `409 SEAT_TAKEN`.
+- `[2/7]` 100 overlapping multi-seat holds (3–6 seats from a 12-seat pool): pairwise disjoint winners and zero partial locks.
+- `[3/7]` Expiry frees seats immediately on read/hold before the 5s sweeper, expired pay returns `410 HOLD_EXPIRED`, and the sweeper cleans up stale holds.
+- `[4/7]` 20 parallel identical holds and pays with the same `Idempotency-Key` produce 1 booking and 19 `Idempotent-Replay: true` responses, plus `422` on body mismatch.
+- `[5/7]` Sequential and 10-way parallel double pay return `409 HOLD_ALREADY_PAID`, and non-owner pay returns `403 NOT_HOLD_OWNER`.
+- `[6/7]` `/api/stats` reports `ok: true` with 0 violations, matches the test harness's independent sold count, and read-only SQLite inspection confirms the `UNIQUE` index on `bookings.seat_id`.
+- `[7/7]` 500 parallel `GET /api/seats` requests return consistent cached data and `ETag` (`304` on `If-None-Match`), and an expired hold immediately shows `AVAILABLE` through the cache.
 
 Running `npm test` writes the report to `docs/concurrency-test-output.txt`. To verify the tests genuinely catch races (sanity check), temporarily switch `.immediate()` to deferred `tx()` or bypass the availability check in `server/services/holds.js` and re-run `npm test` to confirm Tests 1–2 fail before reverting.
 
@@ -159,6 +203,17 @@ Running `npm test` writes the report to `docs/concurrency-test-output.txt`. To v
 6. **Protect the system.** Place a virtual waiting room in front of the booking flow to admit users at a sustainable rate, rate-limit per user and IP, filter bots, run stateless app servers behind a load balancer with per-show connection caps, and load-test using a scaled-up version of `scripts/concurrency-test.js`. Track hold-conflict rate, p99 latency, and oversell count (must stay zero) as key metrics.
 
 This project already implements atomic holds, server-time expiry, the database `UNIQUE` constraint, and idempotency keys; it does not yet implement read caching, a virtual queue, or sharding.
+
+## Deploy to Render
+
+This repository includes a [render.yaml](render.yaml) Blueprint and `.node-version` (`20`) to deploy the Express API and built React client as a single web service:
+
+- **Build command:** `npm install --include=dev && npm run build` (installs Vite from `devDependencies` and builds `client/dist`)
+- **Start command:** `npm start`
+- **Health check:** `/api/health`
+- **Environment variables:** `NODE_VERSION=20`, `DB_PATH=/tmp/seats.db`, `HOLD_TTL_SECONDS=120`, `MAX_SEATS_PER_HOLD=6` (Render injects `PORT` automatically)
+
+This service must run as a **single instance**: SQLite is single-writer on local ephemeral storage and the expiry sweeper runs in-process, so horizontal scaling would split database state and break the atomic hold and no-oversell guarantees. See the [design note](#design-note-scaling-to-50000-seats-and-500000-users-in-ten-minutes) above for how to evolve this to multiple instances.
 
 ## Limitations and what I would do next
 

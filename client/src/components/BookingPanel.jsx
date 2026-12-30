@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useCountdown } from '../hooks/useCountdown.js';
+import { summarizeByTier } from '../tiers.js';
 
 const inrFormatter = new Intl.NumberFormat('en-IN', {
   style: 'currency',
@@ -10,8 +11,66 @@ function formatPaise(paise) {
   return inrFormatter.format(paise / 100);
 }
 
+function TierBreakdown({ seats }) {
+  const tiers = summarizeByTier(seats);
+  if (tiers.length === 0) return null;
+
+  return (
+    <div className="tier-breakdown">
+      {tiers.map((tier) => (
+        <div key={`${tier.key}-${tier.unitPricePaise}`} className="tier-breakdown__row">
+          <span>
+            {tier.count} × {tier.label} ({formatPaise(tier.unitPricePaise)})
+          </span>
+          <span>{formatPaise(tier.subtotalPaise)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SoldAndBoughtSummary({ soldSeats, myBookings, onOpenTickets }) {
+  const myBoughtSeatIds = myBookings.flatMap((b) => b.seatIds);
+
+  return (
+    <div className="panel panel--secondary" aria-label="Sold seats and your tickets">
+      <div className="panel__header">
+        <h3 className="panel__subtitle">Sold &amp; bought seats</h3>
+        <span className="panel__count">{soldSeats.length} sold</span>
+      </div>
+
+      <dl className="summary-list">
+        <div className="summary-list__row">
+          <dt>Your bought tickets</dt>
+          <dd>
+            {myBoughtSeatIds.length > 0 ? myBoughtSeatIds.join(', ') : 'None yet'}
+          </dd>
+        </div>
+        <div className="summary-list__row">
+          <dt>All sold seats</dt>
+          <dd>
+            {soldSeats.length > 0 ? soldSeats.map((s) => s.id).join(', ') : 'None'}
+          </dd>
+        </div>
+      </dl>
+
+      {myBookings.length > 0 ? (
+        <button
+          type="button"
+          className="btn btn--secondary btn--full btn--sm"
+          onClick={onOpenTickets}
+        >
+          View my tickets ({myBookings.length})
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export default function BookingPanel({
   selectedSeats,
+  soldSeats,
+  myBookings,
   maxSeats,
   activeHold,
   clockOffset,
@@ -23,6 +82,7 @@ export default function BookingPanel({
   onReleaseHold,
   onHoldExpired,
   onResetReceipt,
+  onOpenTickets,
 }) {
   const [simulateFail, setSimulateFail] = useState(false);
 
@@ -33,10 +93,12 @@ export default function BookingPanel({
     onHoldExpired
   );
 
+  let mainCard;
+
   // Mode 3: Success receipt after payment
   if (bookingReceipt) {
-    return (
-      <aside className="panel" aria-label="Booking summary">
+    mainCard = (
+      <div className="panel" aria-label="Booking summary">
         <div className="panel__badge panel__badge--success">Booked!</div>
         <h2 className="panel__title">Tickets confirmed</h2>
         <dl className="summary-list">
@@ -53,21 +115,28 @@ export default function BookingPanel({
             <dd className="mono">{bookingReceipt.paymentReference}</dd>
           </div>
         </dl>
-        <button
-          type="button"
-          className="btn btn--primary btn--full"
-          onClick={onResetReceipt}
-        >
-          Book more seats
-        </button>
-      </aside>
+        <div className="panel__actions">
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={onOpenTickets}
+          >
+            View my tickets
+          </button>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            onClick={onResetReceipt}
+          >
+            Book more seats
+          </button>
+        </div>
+      </div>
     );
-  }
-
-  // Mode 2: Holding (derived from seats with mine: true)
-  if (activeHold) {
-    return (
-      <aside className="panel" aria-label="Active hold">
+  } else if (activeHold) {
+    // Mode 2: Holding (derived from seats with mine: true)
+    mainCard = (
+      <div className="panel" aria-label="Active hold">
         <div className="panel__header">
           <h2 className="panel__title">Active hold</h2>
           <span
@@ -91,7 +160,12 @@ export default function BookingPanel({
             <dt>Seats ({activeHold.seats.length})</dt>
             <dd>{activeHold.seats.map((s) => s.id).join(', ')}</dd>
           </div>
-          <div className="summary-list__row">
+        </dl>
+
+        <TierBreakdown seats={activeHold.seats} />
+
+        <dl className="summary-list">
+          <div className="summary-list__row summary-list__row--total">
             <dt>Total</dt>
             <dd>{formatPaise(activeHold.totalPaise)}</dd>
           </div>
@@ -140,57 +214,73 @@ export default function BookingPanel({
             </button>
           </div>
         )}
-      </aside>
+      </div>
+    );
+  } else {
+    // Mode 1: Selecting seats
+    const totalPaise = selectedSeats.reduce((sum, s) => sum + s.pricePaise, 0);
+
+    mainCard = (
+      <div className="panel" aria-label="Seat selection">
+        <div className="panel__header">
+          <h2 className="panel__title">Your selection</h2>
+          <span className="panel__count">
+            {selectedSeats.length}/{maxSeats}
+          </span>
+        </div>
+
+        {selectedSeats.length === 0 ? (
+          <p className="panel__empty">Click any green seat to select up to {maxSeats} seats.</p>
+        ) : (
+          <>
+            <dl className="summary-list">
+              <div className="summary-list__row">
+                <dt>Seats</dt>
+                <dd>{selectedSeats.map((s) => s.id).join(', ')}</dd>
+              </div>
+            </dl>
+            <TierBreakdown seats={selectedSeats} />
+            <dl className="summary-list">
+              <div className="summary-list__row summary-list__row--total">
+                <dt>Total</dt>
+                <dd>{formatPaise(totalPaise)}</dd>
+              </div>
+            </dl>
+          </>
+        )}
+
+        <div className="panel__actions">
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={selectedSeats.length === 0 || inFlight}
+            onClick={onHoldSeats}
+          >
+            {inFlight ? 'Holding...' : 'Hold seats'}
+          </button>
+          {selectedSeats.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn--ghost"
+              disabled={inFlight}
+              onClick={onClearSelection}
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>
+      </div>
     );
   }
 
-  // Mode 1: Selecting seats
-  const totalPaise = selectedSeats.reduce((sum, s) => sum + s.pricePaise, 0);
-
   return (
-    <aside className="panel" aria-label="Seat selection">
-      <div className="panel__header">
-        <h2 className="panel__title">Your selection</h2>
-        <span className="panel__count">
-          {selectedSeats.length}/{maxSeats}
-        </span>
-      </div>
-
-      {selectedSeats.length === 0 ? (
-        <p className="panel__empty">Click any green seat to select up to {maxSeats} seats.</p>
-      ) : (
-        <dl className="summary-list">
-          <div className="summary-list__row">
-            <dt>Seats</dt>
-            <dd>{selectedSeats.map((s) => s.id).join(', ')}</dd>
-          </div>
-          <div className="summary-list__row">
-            <dt>Total</dt>
-            <dd>{formatPaise(totalPaise)}</dd>
-          </div>
-        </dl>
-      )}
-
-      <div className="panel__actions">
-        <button
-          type="button"
-          className="btn btn--primary"
-          disabled={selectedSeats.length === 0 || inFlight}
-          onClick={onHoldSeats}
-        >
-          {inFlight ? 'Holding...' : 'Hold seats'}
-        </button>
-        {selectedSeats.length > 0 ? (
-          <button
-            type="button"
-            className="btn btn--ghost"
-            disabled={inFlight}
-            onClick={onClearSelection}
-          >
-            Clear
-          </button>
-        ) : null}
-      </div>
+    <aside className="sidebar">
+      {mainCard}
+      <SoldAndBoughtSummary
+        soldSeats={soldSeats}
+        myBookings={myBookings}
+        onOpenTickets={onOpenTickets}
+      />
     </aside>
   );
 }

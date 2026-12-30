@@ -6,14 +6,30 @@ import {
 const MUTATION_TIMEOUT_MS = 10_000;
 
 export class ApiRequestError extends Error {
-  constructor({ kind, status = 0, code = 'NETWORK_ERROR', message, details }) {
+  constructor({ kind, status = 0, code = 'NETWORK_ERROR', message, details, retryAfter }) {
     super(message);
     this.name = 'ApiRequestError';
     this.kind = kind; // 'http' | 'network'
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfter = retryAfter;
   }
+}
+
+async function parseJsonOrThrow(res, fallbackMessage) {
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new ApiRequestError({
+      kind: 'http',
+      status: res.status,
+      code: data?.error?.code || 'INTERNAL_ERROR',
+      message: data?.error?.message || `${fallbackMessage} (${res.status})`,
+      details: data?.error?.details,
+      retryAfter: res.headers.get('Retry-After'),
+    });
+  }
+  return data;
 }
 
 export async function fetchSeats(userId, signal) {
@@ -22,19 +38,37 @@ export async function fetchSeats(userId, signal) {
     headers: userId ? { 'X-User-Id': userId } : {},
     signal,
   });
+  return parseJsonOrThrow(res, 'Failed to load seats');
+}
 
-  const data = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new ApiRequestError({
-      kind: 'http',
-      status: res.status,
-      code: data?.error?.code || 'INTERNAL_ERROR',
-      message: data?.error?.message || `Failed to load seats (${res.status})`,
-      details: data?.error?.details,
-    });
-  }
+export async function suggestBestSeats(count) {
+  const res = await fetch(`/api/seats/suggest?count=${encodeURIComponent(count)}`, {
+    method: 'GET',
+  });
+  return parseJsonOrThrow(res, 'Failed to find seats');
+}
 
-  return data;
+export async function fetchMyBookings(userId) {
+  const res = await fetch('/api/bookings/mine', {
+    method: 'GET',
+    headers: { 'X-User-Id': userId },
+  });
+  return parseJsonOrThrow(res, 'Failed to load bookings');
+}
+
+export async function fetchMetrics() {
+  const res = await fetch('/api/metrics', { method: 'GET' });
+  return parseJsonOrThrow(res, 'Failed to load metrics');
+}
+
+export async function fetchStats() {
+  const res = await fetch('/api/stats', { method: 'GET' });
+  return parseJsonOrThrow(res, 'Failed to load stats');
+}
+
+export async function resetAllSeatsApi() {
+  const res = await fetch('/api/reset', { method: 'POST' });
+  return parseJsonOrThrow(res, 'Failed to reset seats');
 }
 
 async function mutateWithIdempotency({ userId, action, payload, method, url, body }) {
@@ -65,8 +99,6 @@ async function mutateWithIdempotency({ userId, action, payload, method, url, bod
 
     res = await fetch(url, init);
   } catch {
-    // Network drop or 10s AbortController timeout: no definitive HTTP response arrived,
-    // so keep the pending Idempotency-Key for a safe retry with the same payload.
     throw new ApiRequestError({
       kind: 'network',
       code: 'NETWORK_ERROR',
@@ -76,21 +108,8 @@ async function mutateWithIdempotency({ userId, action, payload, method, url, bod
     clearTimeout(timeoutId);
   }
 
-  // Any HTTP response is definitive, so discard the key before handling success or error.
   discardIdempotencyKey(userId, action, payload);
-
-  const data = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new ApiRequestError({
-      kind: 'http',
-      status: res.status,
-      code: data?.error?.code || 'INTERNAL_ERROR',
-      message: data?.error?.message || `Request failed (${res.status})`,
-      details: data?.error?.details,
-    });
-  }
-
-  return data;
+  return parseJsonOrThrow(res, 'Request failed');
 }
 
 export function holdSeats(userId, seatIds) {
