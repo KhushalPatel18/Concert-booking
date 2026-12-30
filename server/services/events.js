@@ -1,63 +1,119 @@
 const HEARTBEAT_MS = 25_000;
 
-let version = 1;
-const clients = new Set();
+let globalVersion = 1;
+const showVersions = new Map();
+const globalClients = new Set();
+const showClients = new Map();
 let heartbeatTimer = null;
 
-function ensureHeartbeat() {
-  if (heartbeatTimer !== null || clients.size === 0) {
-    return;
+function totalClients() {
+  let count = globalClients.size;
+  for (const set of showClients.values()) {
+    count += set.size;
   }
-  heartbeatTimer = setInterval(() => {
-    for (const res of clients) {
-      try {
-        res.write(': heartbeat\n\n');
-      } catch {
-        clients.delete(res);
-      }
-    }
-    if (clients.size === 0 && heartbeatTimer !== null) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-  }, HEARTBEAT_MS);
-  heartbeatTimer.unref();
+  return count;
 }
 
 function stopHeartbeatIfEmpty() {
-  if (clients.size === 0 && heartbeatTimer !== null) {
+  if (totalClients() === 0 && heartbeatTimer !== null) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
 }
 
-function getVersion() {
-  return version;
+function removeClient(res, showId) {
+  if (showId) {
+    const set = showClients.get(showId);
+    if (set) {
+      set.delete(res);
+      if (set.size === 0) showClients.delete(showId);
+    }
+  } else {
+    globalClients.delete(res);
+  }
+  stopHeartbeatIfEmpty();
 }
 
-function getClientCount() {
-  return clients.size;
-}
-
-/**
- * Advances the monotonic seat-map version and pushes a lightweight SSE event
- * to all connected clients so they refetch /api/seats immediately.
- */
-function bumpVersion() {
-  version += 1;
-  const payload = `data: ${JSON.stringify({ type: 'seats-changed', version })}\n\n`;
-  for (const res of clients) {
+function writeSafe(set, payload, showId = null) {
+  if (!set) return;
+  for (const res of set) {
     try {
       res.write(payload);
     } catch {
-      clients.delete(res);
+      removeClient(res, showId);
     }
   }
-  stopHeartbeatIfEmpty();
-  return version;
 }
 
-function subscribe(req, res) {
+function ensureHeartbeat() {
+  if (heartbeatTimer !== null || totalClients() === 0) {
+    return;
+  }
+  heartbeatTimer = setInterval(() => {
+    writeSafe(globalClients, ': heartbeat\n\n', null);
+    for (const [showId, set] of showClients.entries()) {
+      writeSafe(set, ': heartbeat\n\n', showId);
+    }
+    stopHeartbeatIfEmpty();
+  }, HEARTBEAT_MS);
+  heartbeatTimer.unref();
+}
+
+function getVersion(showId = null) {
+  if (!showId) return globalVersion;
+  return showVersions.get(showId) ?? 1;
+}
+
+function getClientCount(showId = null) {
+  if (showId) {
+    return showClients.get(showId)?.size ?? 0;
+  }
+  return totalClients();
+}
+
+function getClientCountsByShow() {
+  const counts = { global: globalClients.size };
+  for (const [showId, set] of showClients.entries()) {
+    counts[showId] = set.size;
+  }
+  return counts;
+}
+
+/**
+ * Advances monotonic version and pushes a lightweight SSE event scoped to the
+ * mutated show (plus global listeners). When showId is omitted (e.g. test reset),
+ * every tracked show version is bumped and all listeners are notified.
+ */
+function bumpVersion(showId = null) {
+  globalVersion += 1;
+  if (showId) {
+    const nextShowVersion = (showVersions.get(showId) ?? 1) + 1;
+    showVersions.set(showId, nextShowVersion);
+
+    const showPayload = `data: ${JSON.stringify({ type: 'seats-changed', showId, version: nextShowVersion })}\n\n`;
+    writeSafe(showClients.get(showId), showPayload, showId);
+
+    const globalPayload = `data: ${JSON.stringify({ type: 'seats-changed', showId, version: globalVersion })}\n\n`;
+    writeSafe(globalClients, globalPayload, null);
+
+    stopHeartbeatIfEmpty();
+    return nextShowVersion;
+  }
+
+  for (const [trackedShowId, current] of showVersions.entries()) {
+    const next = current + 1;
+    showVersions.set(trackedShowId, next);
+    const payload = `data: ${JSON.stringify({ type: 'seats-changed', showId: trackedShowId, version: next })}\n\n`;
+    writeSafe(showClients.get(trackedShowId), payload, trackedShowId);
+  }
+  const globalPayload = `data: ${JSON.stringify({ type: 'seats-changed', version: globalVersion })}\n\n`;
+  writeSafe(globalClients, globalPayload, null);
+
+  stopHeartbeatIfEmpty();
+  return globalVersion;
+}
+
+function subscribe(req, res, showId = null) {
   res.set({
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
@@ -68,15 +124,22 @@ function subscribe(req, res) {
     res.flushHeaders();
   }
 
-  res.write(`: connected version=${version}\n\n`);
-  clients.add(res);
+  const currentVersion = getVersion(showId);
+  res.write(`: connected version=${currentVersion}${showId ? ` showId=${showId}` : ''}\n\n`);
+
+  if (showId) {
+    let set = showClients.get(showId);
+    if (!set) {
+      set = new Set();
+      showClients.set(showId, set);
+    }
+    set.add(res);
+  } else {
+    globalClients.add(res);
+  }
   ensureHeartbeat();
 
-  const cleanup = () => {
-    clients.delete(res);
-    stopHeartbeatIfEmpty();
-  };
-
+  const cleanup = () => removeClient(res, showId);
   req.on('close', cleanup);
   res.on('close', cleanup);
 }
@@ -86,19 +149,22 @@ function closeAllEvents() {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
-  for (const res of clients) {
-    try {
-      res.end();
-    } catch {
-      // Ignore already-closed sockets during shutdown.
+  for (const res of globalClients) {
+    try { res.end(); } catch { /* ignore */ }
+  }
+  globalClients.clear();
+  for (const set of showClients.values()) {
+    for (const res of set) {
+      try { res.end(); } catch { /* ignore */ }
     }
   }
-  clients.clear();
+  showClients.clear();
 }
 
 module.exports = {
   getVersion,
   getClientCount,
+  getClientCountsByShow,
   bumpVersion,
   subscribe,
   closeAllEvents,

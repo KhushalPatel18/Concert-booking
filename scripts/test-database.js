@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { databaseConfig } = require('../server/config');
+const { DEFAULT_SHOW_ID } = require('../server/constants');
 
 async function createTestDatabase() {
   const url = process.env.TEST_DATABASE_URL;
@@ -12,8 +13,6 @@ async function createTestDatabase() {
     throw new Error('Use a separate loopback PostgreSQL database with a name ending in _test');
   }
 
-  // Set connection settings before loading the application pool. The child
-  // inherits the same schema-only search path, without a public fallback.
   const schema = 'concert_' + crypto.randomBytes(16).toString('hex');
   process.env.DATABASE_URL = url;
   process.env.DATABASE_URL_UNPOOLED = url;
@@ -22,7 +21,6 @@ async function createTestDatabase() {
   let created = false;
   async function cleanup() {
     try {
-      // Only this internally generated identifier enters DDL.
       if (created) await pool.query(`DROP SCHEMA "${schema}" CASCADE`);
     } finally {
       await pool.end();
@@ -40,7 +38,13 @@ async function createTestDatabase() {
     const { migrate } = require('../server/migrate');
     const { seed } = require('../server/seed');
     await migrate();
-    if (await seed() !== 500) throw new Error('Expected 500 new seats');
+    const seeded = await seed();
+    if (seeded !== 1220) throw new Error(`Expected 1220 seeded seats across 6 concerts, got ${seeded}`);
+    const { rows: [def] } = await pool.query(
+      'SELECT COUNT(*)::int AS count FROM seats WHERE show_id = $1',
+      [DEFAULT_SHOW_ID]
+    );
+    if (def.count !== 500) throw new Error(`Expected 500 seats in ${DEFAULT_SHOW_ID}, got ${def.count}`);
     return { pool, cleanup };
   } catch (err) {
     await cleanup();

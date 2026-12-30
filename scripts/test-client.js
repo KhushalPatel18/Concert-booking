@@ -46,8 +46,13 @@ function createClient(baseUrl) {
     };
   }
 
-  function hold(user, seatIds, key = crypto.randomUUID()) {
-    return api('POST', '/api/holds', {
+  function hold(user, seatIds, key = crypto.randomUUID(), showId = undefined) {
+    const body = showId ? { showId, seatIds } : { seatIds };
+    return api('POST', '/api/holds', { user, key, body });
+  }
+
+  function holdInShow(user, showId, seatIds, key = crypto.randomUUID()) {
+    return api('POST', `/api/shows/${encodeURIComponent(showId)}/holds`, {
       user,
       key,
       body: { seatIds },
@@ -55,26 +60,21 @@ function createClient(baseUrl) {
   }
 
   function pay(user, holdId, key = crypto.randomUUID(), body = {}) {
-    return api('POST', `/api/holds/${holdId}/pay`, {
-      user,
-      key,
-      body,
-    });
+    return api('POST', `/api/holds/${holdId}/pay`, { user, key, body });
   }
 
   function cancel(user, holdId, key = crypto.randomUUID()) {
-    return api('DELETE', `/api/holds/${holdId}`, {
-      user,
-      key,
-    });
+    return api('DELETE', `/api/holds/${holdId}`, { user, key });
   }
 
-  function getSeats(user) {
-    return api('GET', '/api/seats', { user });
+  function getSeats(user, showId = undefined) {
+    const route = showId ? `/api/shows/${encodeURIComponent(showId)}/seats` : '/api/seats';
+    return api('GET', route, { user });
   }
 
-  function getStats() {
-    return api('GET', '/api/stats');
+  function getStats(showId = undefined) {
+    const route = showId ? `/api/stats?showId=${encodeURIComponent(showId)}` : '/api/stats';
+    return api('GET', route);
   }
 
   async function guest() {
@@ -107,13 +107,11 @@ function createClient(baseUrl) {
     return { ...loggedIn, credentials };
   }
 
-  return { baseUrl, api, hold, pay, cancel, getSeats, getStats, guest, signIn, register };
+  return { baseUrl, api, hold, holdInShow, pay, cancel, getSeats, getStats, guest, signIn, register };
 }
 
 async function prepareCustomers(client) {
   client.users = [];
-  // Distinct accounts keep the overlapping race about seat contention.
-  // Bound the number of simultaneous Argon2 operations on small CI machines.
   for (let batch = 0; batch < 25; batch++) {
     const users = await Promise.all(Array.from({ length: 4 }, () => client.register()));
     client.users.push(...users);

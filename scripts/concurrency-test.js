@@ -100,6 +100,7 @@ function stopChild(child) {
 
 const { createClient, prepareCustomers } = require('./test-client');
 const { accountTests } = require('./auth-tests');
+const { phase3Tests } = require('./phase3-tests');
 
 function createTestRunner() {
   const lines = [];
@@ -660,11 +661,12 @@ async function testFinalIntegrity(client, pool, state, check) {
   check(duplicates.length === 0, 'no seat has > 1 booking in PostgreSQL', 0, duplicates);
   const { rowCount } = await pool.query(`
     SELECT 1 FROM pg_constraint c
-    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attname = 'seat_id'
+    JOIN pg_attribute a1 ON a1.attrelid = c.conrelid AND a1.attname = 'show_id'
+    JOIN pg_attribute a2 ON a2.attrelid = c.conrelid AND a2.attname = 'seat_id'
     WHERE c.conrelid = 'bookings'::regclass AND c.contype = 'u'
-      AND c.conkey = ARRAY[a.attnum]
+      AND c.conkey = ARRAY[a1.attnum, a2.attnum]
   `);
-  check(rowCount === 1, 'UNIQUE constraint exists on bookings.seat_id', 1, rowCount);
+  check(rowCount === 1, 'UNIQUE constraint exists on bookings (show_id, seat_id)', 1, rowCount);
 
   return `${stats.bookings.count} bookings verified, 0 violations`;
 }
@@ -806,7 +808,10 @@ async function main() {
 
     const health = await waitForHealth(baseUrl, 15000);
     assert.equal(health.dbPath, 'postgresql');
-    assert.equal(health.seats, 500);
+    assert.equal(health.defaultShowSeats, 500);
+    assert.equal(health.seats, 1220);
+    assert.equal(health.events, 6);
+    assert.equal(health.shows, 7);
   }
 
   async function restart() {
@@ -832,7 +837,7 @@ async function main() {
     const state = { soldSeatsCount: 0 };
     const results = [];
 
-    const totalTests = 11 + accountTests.length;
+    const totalTests = 11 + accountTests.length + phase3Tests.length;
     results.push(
       await runner.runTest(1, totalTests, '200 concurrent holds on one seat', (check) =>
         testSingleSeatContention(client, allSeats, check)
@@ -891,6 +896,12 @@ async function main() {
     );
 
     for (const [label, test] of accountTests) {
+      results.push(await runner.runTest(results.length + 1, totalTests, label, () =>
+        test(client, pool, restart)
+      ));
+    }
+
+    for (const [label, test] of phase3Tests) {
       results.push(await runner.runTest(results.length + 1, totalTests, label, () =>
         test(client, pool, restart)
       ));

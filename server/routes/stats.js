@@ -5,7 +5,10 @@ const { getStats } = require('../services/stats');
 const router = express.Router();
 
 router.get('/', asyncRoute(async (req, res) => {
-  const stats = await getStats();
+  const showId = typeof req.query.showId === 'string' && req.query.showId.trim()
+    ? req.query.showId.trim()
+    : null;
+  const stats = await getStats(showId);
   if (!stats.ok && req.user?.role !== 'admin') {
     stats.violations = ['Integrity check failed'];
   }

@@ -64,8 +64,11 @@ async function sessionLifecycle(client, pool, restart) {
 async function guestAndForgery(client) {
   const headers = { 'X-User-Id': client.admin.user.id };
   for (const [method, route] of [
-    ['POST', '/api/holds'], ['POST', '/api/holds/missing/pay'], ['DELETE', '/api/holds/missing'],
-    ['GET', '/api/bookings/mine'], ['GET', '/api/metrics'], ['POST', '/api/reset'],
+    ['POST', '/api/holds'], ['POST', '/api/shows/show_default/holds'],
+    ['POST', '/api/holds/missing/pay'], ['DELETE', '/api/holds/missing'],
+    ['GET', '/api/bookings/mine'], ['GET', '/api/metrics'],
+    ['GET', '/api/admin/overview'], ['POST', '/api/admin/concerts'],
+    ['POST', '/api/reset'],
   ]) {
     assert.equal((await client.api(method, route, { headers })).status, 401);
   }
@@ -85,7 +88,9 @@ async function csrf(client) {
   for (const [method, route, user] of [
     ['POST', '/api/auth/login', guest], ['POST', '/api/auth/signup', guest],
     ['POST', '/api/auth/logout', customer], ['POST', '/api/holds', customer],
+    ['POST', '/api/shows/show_default/holds', customer],
     ['POST', '/api/holds/missing/pay', customer], ['DELETE', '/api/holds/missing', customer],
+    ['POST', '/api/admin/concerts', client.admin],
     ['POST', '/api/reset', client.admin],
   ]) {
     for (const headers of [{}, { 'X-CSRF-Token': client.users[1].csrfToken }]) {
@@ -105,6 +110,7 @@ async function adminRole(client) {
   const customer = await client.register({ role: 'admin' });
   const forged = { user: customer, headers: { 'X-User-Id': client.admin.user.id } };
   assert.equal((await client.api('GET', '/api/metrics', forged)).status, 403);
+  assert.equal((await client.api('GET', '/api/admin/overview', forged)).status, 403);
   assert.equal((await client.api('POST', '/api/reset', forged)).status, 403);
   const { promote } = require('./promote-admin');
   await promote(customer.user.id);
@@ -112,6 +118,7 @@ async function adminRole(client) {
   const admin = await client.signIn(customer.credentials);
   assert.equal(admin.user.role, 'admin');
   assert.equal((await client.api('GET', '/api/metrics', { user: admin })).status, 200);
+  assert.equal((await client.api('GET', '/api/admin/overview', { user: admin })).status, 200);
   return 'promotion revokes old sessions';
 }
 
@@ -138,6 +145,7 @@ async function ownership(client) {
   });
   assert.equal((await history(owner)).body.bookings[0].holdId, id);
   assert.deepEqual((await history(other)).body.bookings, []);
+  assert.equal((await client.api('GET', `/api/bookings/mine/${id}`, { user: other })).status, 403);
   return 'one winner, private projections and ticket history';
 }
 
@@ -186,19 +194,45 @@ async function archiveMigration(client, pool) {
       INSERT INTO idempotency_keys VALUES ('old-owner','key','hash','{}',200,10);
     `);
     await db.query(await sql('002_accounts.sql'));
+    await db.query(await sql('003_multi_concert.sql'));
     const { rows } = await db.query(`
-      SELECT u.archived, u.email, u.password_hash, s.status
+      SELECT u.archived, u.email, u.password_hash, s.status, s.show_id,
+             h.show_id AS hold_show_id, h.booking_reference, b.show_id AS bkg_show_id, b.ticket_code
       FROM bookings b JOIN holds h ON b.hold_id=h.id AND b.user_id=h.user_id
-      JOIN seats s ON b.seat_id=s.id JOIN users u ON b.user_id=u.id
+      JOIN seats s ON b.show_id=s.show_id AND b.seat_id=s.id JOIN users u ON b.user_id=u.id
       JOIN idempotency_keys k ON k.user_id=u.id
     `);
-    assert.deepEqual(rows, [{ archived: true, email: null, password_hash: null, status: 'SOLD' }]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].archived, true);
+    assert.equal(rows[0].email, null);
+    assert.equal(rows[0].password_hash, null);
+    assert.equal(rows[0].status, 'SOLD');
+    assert.equal(rows[0].show_id, 'show_default');
+    assert.equal(rows[0].hold_show_id, 'show_default');
+    assert.equal(rows[0].bkg_show_id, 'show_default');
+    assert.match(rows[0].booking_reference, /^CB-LEGACY-/);
+    assert.match(rows[0].ticket_code, /^TKT-LEGACY-/);
+
     await assert.rejects(db.query("UPDATE bookings SET user_id='unregistered'"), { code: '23503' });
+
+    // Verify independent A1 seat is allowed in a second show while cross-show linking fails.
+    await db.query(`
+      INSERT INTO shows (id, event_id, venue_id, label, starts_at, booking_opens_at, booking_closes_at, status, seat_rows, seats_per_row)
+      VALUES ('show_second', 'evt_aurora_pulse', 'venue_indira_dome', 'Night 2', now() + interval '20 days', now() - interval '1 day', now() + interval '20 days', 'ON_SALE', 2, 2);
+      INSERT INTO pricing_tiers (id, show_id, tier_key, name, price_paise, row_start, row_end, sort_order)
+      VALUES ('tier_second', 'show_second', 'premium', 'Premium', 400000, 'A', 'B', 1);
+      INSERT INTO seats (show_id, id, row_label, number, price, tier_id)
+      VALUES ('show_second', 'A1', 'A', 1, 400000, 'tier_second');
+    `);
+    await assert.rejects(
+      db.query("INSERT INTO hold_seats (hold_id, show_id, seat_id) VALUES ('paid', 'show_second', 'A1')"),
+      { code: '23503' }
+    );
   } finally {
     await db.query('ROLLBACK');
     db.release();
   }
-  return 'sale and replay preserved, orphan ownership rejected';
+  return 'Phase 1→2→3 history preserved, refs backfilled, cross-show FK enforced';
 }
 
 const accountTests = [

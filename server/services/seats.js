@@ -1,50 +1,103 @@
 const crypto = require('crypto');
 const config = require('../config');
 const { pool } = require('../db');
+const { DEFAULT_SHOW_ID } = require('../constants');
 const { AppError } = require('../errors');
 const { getVersion } = require('./events');
+const { computeShowBookability } = require('./concerts');
+
+const showMetaSQL = `
+  SELECT
+    floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS server_time,
+    sh.id, sh.event_id, sh.label, sh.starts_at, sh.booking_opens_at, sh.booking_closes_at,
+    sh.status AS show_status, sh.seat_rows, sh.seats_per_row,
+    e.status AS event_status, e.title AS event_title, e.artist AS event_artist
+  FROM shows sh
+  JOIN events e ON e.id = sh.event_id
+  WHERE sh.id = $1
+    AND e.status IN ('PUBLISHED', 'CANCELLED')
+    AND sh.status <> 'ARCHIVED'
+`;
 
 const listSeatsSQL = `
   SELECT
-    floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS server_time,
     s.id,
     s.row_label,
     s.number,
     s.price,
+    s.tier_id,
+    pt.tier_key,
+    pt.name AS tier_name,
     s.status AS seat_status,
     s.hold_id,
     h.user_id AS hold_user_id,
     h.status AS hold_status,
     h.expires_at AS hold_expires_at
   FROM seats s
+  JOIN pricing_tiers pt ON pt.id = s.tier_id AND pt.show_id = s.show_id
   LEFT JOIN holds h ON h.id = s.hold_id
+  WHERE s.show_id = $1
   ORDER BY s.row_label ASC, s.number ASC
 `;
 
-// Shared seat-map cache keyed by (version, nextExpiryAt).
-// Invariant: cache is never trusted past the earliest active hold's expires_at,
-// so expired holds immediately appear AVAILABLE without waiting for the sweeper.
-let sharedCache = null;
-let loading = null;
+const listTiersSQL = `
+  SELECT id, tier_key AS "key", name, price_paise AS "pricePaise",
+         row_start AS "rowStart", row_end AS "rowEnd", sort_order AS "sortOrder"
+  FROM pricing_tiers
+  WHERE show_id = $1
+  ORDER BY sort_order ASC, row_start ASC
+`;
 
-async function buildSharedCache(version) {
+// Per-show seat-map cache keyed by (showId, version, nextTransitionAt).
+// Invariant: mutating show A invalidates ONLY show A's cache entry; show B keeps serving warm ETag hits.
+const sharedCaches = new Map();
+const loadingByShow = new Map();
+
+function normalizeShowId(showId) {
+  const id = showId || DEFAULT_SHOW_ID;
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/.test(id)) {
+    throw new AppError(404, 'NOT_FOUND', 'Show not found');
+  }
+  return id;
+}
+
+async function buildSharedCache(showId, version) {
   const startedAt = performance.now();
-  const { rows } = await pool.query(listSeatsSQL);
-  const now = rows[0]?.server_time ?? Date.now();
-  let nextExpiryAt = Infinity;
+  const { rows: [showMeta] } = await pool.query(showMetaSQL, [showId]);
+  if (!showMeta) {
+    throw new AppError(404, 'NOT_FOUND', 'Show not found');
+  }
+
+  const [{ rows }, { rows: pricingTiers }] = await Promise.all([
+    pool.query(listSeatsSQL, [showId]),
+    pool.query(listTiersSQL, [showId]),
+  ]);
+
+  const now = showMeta.server_time;
+  let nextTransitionAt = Infinity;
+  const opensMs = new Date(showMeta.booking_opens_at).getTime();
+  const closesMs = new Date(showMeta.booking_closes_at).getTime();
+  if (opensMs > now && opensMs < nextTransitionAt) nextTransitionAt = opensMs;
+  if (closesMs > now && closesMs < nextTransitionAt) nextTransitionAt = closesMs;
+
+  let availableCount = 0;
   const baseSeats = rows.map((row) => {
     let status = 'AVAILABLE';
     if (row.seat_status === 'SOLD') {
       status = 'SOLD';
+    } else if (row.seat_status === 'BLOCKED') {
+      status = 'BLOCKED';
     } else if (
       row.seat_status === 'HELD' &&
       row.hold_status === 'ACTIVE' &&
       row.hold_expires_at > now
     ) {
       status = 'HELD';
-      if (row.hold_expires_at < nextExpiryAt) {
-        nextExpiryAt = row.hold_expires_at;
+      if (row.hold_expires_at < nextTransitionAt) {
+        nextTransitionAt = row.hold_expires_at;
       }
+    } else {
+      availableCount += 1;
     }
 
     return {
@@ -52,6 +105,9 @@ async function buildSharedCache(version) {
       row: row.row_label,
       number: row.number,
       pricePaise: row.price,
+      tierId: row.tier_id,
+      tierKey: row.tier_key,
+      tierName: row.tier_name,
       status,
       holdId: status === 'HELD' ? row.hold_id : null,
       holdUserId: status === 'HELD' ? row.hold_user_id : null,
@@ -59,37 +115,65 @@ async function buildSharedCache(version) {
     };
   });
 
+  const bookability = computeShowBookability(showMeta, now, availableCount);
+
   return {
+    showId,
     version,
-    // Start the expiry budget before the query so latency can only shorten it.
-    validUntil: startedAt + (nextExpiryAt - now),
+    // Start expiry budget before query returned so DB/network latency can only shorten reuse.
+    validUntil: Number.isFinite(nextTransitionAt) ? startedAt + (nextTransitionAt - now) : Infinity,
     serverTime: now,
     loadedAt: performance.now(),
+    show: {
+      id: showMeta.id,
+      eventId: showMeta.event_id,
+      label: showMeta.label,
+      eventTitle: showMeta.event_title,
+      eventArtist: showMeta.event_artist,
+      eventStatus: showMeta.event_status,
+      status: showMeta.show_status,
+      startsAt: new Date(showMeta.starts_at).toISOString(),
+      bookingOpensAt: new Date(showMeta.booking_opens_at).toISOString(),
+      bookingClosesAt: new Date(showMeta.booking_closes_at).toISOString(),
+      seatRows: showMeta.seat_rows,
+      seatsPerRow: showMeta.seats_per_row,
+      bookable: bookability.bookable,
+      bookingReason: bookability.bookingReason,
+      pricingTiers,
+    },
     baseSeats,
     owners: new Set(baseSeats.filter((s) => s.holdUserId).map((s) => s.holdUserId)),
     userProjections: new Map(),
   };
 }
 
-async function getSharedCache() {
+async function getSharedCache(showId) {
+  let cache = sharedCaches.get(showId);
   while (
-    !sharedCache ||
-    sharedCache.version !== getVersion() ||
-    performance.now() >= sharedCache.validUntil
+    !cache ||
+    cache.version !== getVersion(showId) ||
+    performance.now() >= cache.validUntil
   ) {
-    const version = getVersion();
-    if (loading?.version !== version) {
-      const promise = buildSharedCache(version).finally(() => {
-        if (loading?.version === version) loading = null;
+    const version = getVersion(showId);
+    let inflight = loadingByShow.get(showId);
+    if (inflight?.version !== version) {
+      const promise = buildSharedCache(showId, version).finally(() => {
+        if (loadingByShow.get(showId)?.version === version) {
+          loadingByShow.delete(showId);
+        }
       });
-      loading = { version, promise };
+      inflight = { version, promise };
+      loadingByShow.set(showId, inflight);
     }
-    const snapshot = await loading.promise;
-    // A commit during the asynchronous SELECT must not repopulate a stale map.
-    // Recheck the deadline too, in case this query spanned expiry.
-    if (version === getVersion()) sharedCache = snapshot;
+    const snapshot = await inflight.promise;
+    if (version === getVersion(showId)) {
+      sharedCaches.set(showId, snapshot);
+      cache = snapshot;
+    } else {
+      cache = sharedCaches.get(showId);
+    }
   }
-  return sharedCache;
+  return cache;
 }
 
 function getUserProjection(cache, userId) {
@@ -106,6 +190,9 @@ function getUserProjection(cache, userId) {
       row: s.row,
       number: s.number,
       pricePaise: s.pricePaise,
+      tierId: s.tierId,
+      tierKey: s.tierKey,
+      tierName: s.tierName,
       status: s.status,
       mine,
     };
@@ -118,35 +205,45 @@ function getUserProjection(cache, userId) {
 
   const digest = crypto
     .createHash('sha256')
-    .update(JSON.stringify(seats))
+    .update(JSON.stringify({
+      showId: cache.showId,
+      status: cache.show.status,
+      eventStatus: cache.show.eventStatus,
+      bookable: cache.show.bookable,
+      bookingReason: cache.show.bookingReason,
+      pricingTiers: cache.show.pricingTiers,
+      seats,
+    }))
     .digest('hex')
     .slice(0, 24);
   const etag = `"${digest}"`;
 
   const projection = { seats, etag };
-  // Cache the public projection and only a bounded number of owner views.
   if (cacheKey === null || cache.userProjections.size < 16) {
     cache.userProjections.set(cacheKey, projection);
   }
   return projection;
 }
 
-async function listSeatsWithETag(userId = null) {
-  const cache = await getSharedCache();
+async function listSeatsWithETag(userId = null, showId = DEFAULT_SHOW_ID) {
+  const id = normalizeShowId(showId);
+  const cache = await getSharedCache(id);
   const now = cache.serverTime + Math.floor(performance.now() - cache.loadedAt);
   const { seats, etag } = getUserProjection(cache, userId);
   return {
     serverTime: now,
+    showId: id,
+    show: cache.show,
     seats,
     etag,
   };
 }
 
 /**
- * Finds the best group of N adjacent AVAILABLE seats in a single row,
+ * Finds the best group of N adjacent AVAILABLE seats in a single row for a show,
  * preferring rows closest to the middle row and blocks closest to row centre.
  */
-async function suggestSeats(rawCount) {
+async function suggestSeats(rawCount, showId = DEFAULT_SHOW_ID) {
   const parsed = Number(rawCount);
   if (
     rawCount === undefined ||
@@ -162,7 +259,11 @@ async function suggestSeats(rawCount) {
     );
   }
 
-  const { seats } = await listSeatsWithETag();
+  const { show, seats } = await listSeatsWithETag(null, showId);
+  if (!show.bookable && show.bookingReason !== 'SOLD_OUT') {
+    throw new AppError(409, 'SHOW_UNAVAILABLE', `This show is not currently open for booking (${show.bookingReason}).`);
+  }
+
   const rowMap = new Map();
   for (const seat of seats) {
     let rowList = rowMap.get(seat.row);
@@ -175,7 +276,7 @@ async function suggestSeats(rawCount) {
 
   const rows = Array.from(rowMap.values());
   const middleRow = (rows.length - 1) / 2;
-  const centerSeat = (config.SEATS_PER_ROW + 1) / 2;
+  const centerSeat = (show.seatsPerRow + 1) / 2;
 
   let best = null;
 
@@ -196,9 +297,7 @@ async function suggestSeats(rawCount) {
         }
         totalPaise += current.pricePaise;
       }
-      if (!ok) {
-        continue;
-      }
+      if (!ok) continue;
 
       const startNum = rowSeats[i].number;
       const endNum = rowSeats[i + parsed - 1].number;
@@ -240,13 +339,19 @@ async function suggestSeats(rawCount) {
   }
 
   return {
+    showId: show.id,
     seatIds: best.seatIds,
     row: best.row,
     totalPaise: best.totalPaise,
   };
 }
 
+function getCacheSnapshotVersion(showId) {
+  return sharedCaches.get(showId)?.version ?? null;
+}
+
 module.exports = {
   listSeatsWithETag,
   suggestSeats,
+  getCacheSnapshotVersion,
 };

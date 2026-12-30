@@ -37,7 +37,6 @@ async function parseJsonOrThrow(res, fallbackMessage) {
 
 let pendingSession;
 export function fetchSession(force = false) {
-  // Coalesce initial loads so two guest cookies cannot race in React Strict Mode.
   if (pendingSession && !force) return pendingSession.promise;
   pendingSession?.controller.abort();
   const controller = new AbortController();
@@ -59,15 +58,45 @@ export async function authRequest(action, csrfToken, body = {}) {
   return parseJsonOrThrow(res, 'Could not complete the request.');
 }
 
-export async function fetchSeats(signal) {
-  const res = await fetch('/api/seats', { signal });
+function buildQuery(params = {}) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      qs.set(k, String(v).trim());
+    }
+  }
+  const str = qs.toString();
+  return str ? `?${str}` : '';
+}
+
+export async function fetchConcerts(filters = {}, signal) {
+  const res = await fetch(`/api/concerts${buildQuery(filters)}`, { signal });
+  return parseJsonOrThrow(res, 'Failed to load concerts');
+}
+
+export async function fetchConcert(idOrSlug, signal) {
+  const res = await fetch(`/api/concerts/${encodeURIComponent(idOrSlug)}`, { signal });
+  return parseJsonOrThrow(res, 'Failed to load concert details');
+}
+
+export async function fetchShow(showId, signal) {
+  const res = await fetch(`/api/shows/${encodeURIComponent(showId)}`, { signal });
+  return parseJsonOrThrow(res, 'Failed to load show details');
+}
+
+export async function fetchSeats(showId, signal) {
+  const path = showId
+    ? `/api/shows/${encodeURIComponent(showId)}/seats`
+    : '/api/seats';
+  const res = await fetch(path, { signal });
   return parseJsonOrThrow(res, 'Failed to load seats');
 }
 
-export async function suggestBestSeats(count) {
-  const res = await fetch(`/api/seats/suggest?count=${encodeURIComponent(count)}`, {
-    method: 'GET',
-  });
+export async function suggestBestSeats(showId, count) {
+  const path = showId
+    ? `/api/shows/${encodeURIComponent(showId)}/seats/suggest?count=${encodeURIComponent(count)}`
+    : `/api/seats/suggest?count=${encodeURIComponent(count)}`;
+  const res = await fetch(path, { method: 'GET' });
   return parseJsonOrThrow(res, 'Failed to find seats');
 }
 
@@ -81,8 +110,8 @@ export async function fetchMetrics() {
   return parseJsonOrThrow(res, 'Failed to load metrics');
 }
 
-export async function fetchStats() {
-  const res = await fetch('/api/stats', { method: 'GET' });
+export async function fetchStats(showId) {
+  const res = await fetch(`/api/stats${buildQuery({ showId })}`, { method: 'GET' });
   return parseJsonOrThrow(res, 'Failed to load stats');
 }
 
@@ -124,13 +153,13 @@ async function mutateWithIdempotency({ session, action, payload, method, url, bo
   return parseJsonOrThrow(res, 'Request failed');
 }
 
-export function holdSeats(session, seatIds) {
+export function holdSeats(session, showId, seatIds) {
   return mutateWithIdempotency({
     session,
     action: 'hold',
-    payload: { seatIds },
+    payload: { showId, seatIds },
     method: 'POST',
-    url: '/api/holds',
+    url: `/api/shows/${encodeURIComponent(showId)}/holds`,
     body: { seatIds },
   });
 }
@@ -155,4 +184,88 @@ export function releaseHold(session, holdId) {
     method: 'DELETE',
     url: `/api/holds/${encodeURIComponent(holdId)}`,
   });
+}
+
+async function adminMutate(session, method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': session.csrfToken,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  return parseJsonOrThrow(res, 'Admin request failed');
+}
+
+export async function fetchAdminOverview() {
+  const res = await fetch('/api/admin/overview');
+  return parseJsonOrThrow(res, 'Failed to load admin overview');
+}
+
+export async function fetchAdminConcerts() {
+  const res = await fetch('/api/admin/concerts');
+  return parseJsonOrThrow(res, 'Failed to load concerts');
+}
+
+export function createAdminConcert(session, payload) {
+  return adminMutate(session, 'POST', '/api/admin/concerts', payload);
+}
+
+export function updateAdminConcert(session, id, payload) {
+  return adminMutate(session, 'PATCH', `/api/admin/concerts/${encodeURIComponent(id)}`, payload);
+}
+
+export async function fetchAdminVenues() {
+  const res = await fetch('/api/admin/venues');
+  return parseJsonOrThrow(res, 'Failed to load venues');
+}
+
+export function createAdminVenue(session, payload) {
+  return adminMutate(session, 'POST', '/api/admin/venues', payload);
+}
+
+export function updateAdminVenue(session, id, payload) {
+  return adminMutate(session, 'PATCH', `/api/admin/venues/${encodeURIComponent(id)}`, payload);
+}
+
+export async function fetchAdminShows(params = {}) {
+  const res = await fetch(`/api/admin/shows${buildQuery(params)}`);
+  return parseJsonOrThrow(res, 'Failed to load shows');
+}
+
+export function createAdminShow(session, payload) {
+  return adminMutate(session, 'POST', '/api/admin/shows', payload);
+}
+
+export function updateAdminShow(session, id, payload) {
+  return adminMutate(session, 'PATCH', `/api/admin/shows/${encodeURIComponent(id)}`, payload);
+}
+
+export function updateAdminTier(session, showId, tierId, payload) {
+  return adminMutate(
+    session,
+    'PATCH',
+    `/api/admin/shows/${encodeURIComponent(showId)}/tiers/${encodeURIComponent(tierId)}`,
+    payload
+  );
+}
+
+export function updateAdminSeats(session, showId, payload) {
+  return adminMutate(
+    session,
+    'POST',
+    `/api/admin/shows/${encodeURIComponent(showId)}/seats/update`,
+    payload
+  );
+}
+
+export async function fetchAdminInventory(showId) {
+  const res = await fetch(`/api/admin/shows/${encodeURIComponent(showId)}/inventory`);
+  return parseJsonOrThrow(res, 'Failed to load show inventory');
+}
+
+export async function fetchAdminBookings(params = {}) {
+  const res = await fetch(`/api/admin/bookings${buildQuery(params)}`);
+  return parseJsonOrThrow(res, 'Failed to load bookings');
 }

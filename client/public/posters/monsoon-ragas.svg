@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" role="img" aria-label="Monsoon Ragas concert artwork">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e1b4b"/>
+      <stop offset="55%" stop-color="#4c1d95"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" fill="url(#bg)"/>
+  <g stroke="#fde68a" stroke-opacity="0.35" stroke-width="1.5">
+    <line x1="420" y1="0" x2="360" y2="360"/>
+    <line x1="465" y1="0" x2="405" y2="360"/>
+    <line x1="510" y1="0" x2="450" y2="360"/>
+    <line x1="555" y1="0" x2="495" y2="360"/>
+    <line x1="600" y1="0" x2="540" y2="360"/>
+  </g>
+  <circle cx="510" cy="145" r="78" fill="#fbbf24" fill-opacity="0.18"/>
+  <circle cx="510" cy="145" r="46" fill="none" stroke="#fde68a" stroke-width="2" stroke-opacity="0.65"/>
+  <rect y="275" width="640" height="85" fill="#0f0c29" fill-opacity="0.6"/>
+  <text x="36" y="76" fill="#fde68a" font-family="system-ui, sans-serif" font-size="14" font-weight="700" letter-spacing="4">CLASSICAL FUSION</text>
+  <text x="36" y="150" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="42" font-weight="800">Monsoon Ragas</text>
+  <text x="36" y="188" fill="#f3e8ff" font-family="system-ui, sans-serif" font-size="20" font-weight="500">Ananya Rao Collective</text>
+  <text x="36" y="324" fill="#fcd34d" font-family="system-ui, sans-serif" font-size="14" font-weight="600" letter-spacing="2">CHOWDIAH HALL · BENGALURU</text>
+</svg>

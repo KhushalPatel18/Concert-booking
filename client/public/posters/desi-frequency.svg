@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" role="img" aria-label="Desi Frequency Night concert artwork">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#052e16"/>
+      <stop offset="55%" stop-color="#065f46"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" fill="url(#bg)"/>
+  <g fill="#34d399" fill-opacity="0.35">
+    <rect x="392" y="170" width="22" height="105" rx="4"/>
+    <rect x="424" y="110" width="22" height="165" rx="4"/>
+    <rect x="456" y="142" width="22" height="133" rx="4"/>
+    <rect x="488" y="68" width="22" height="207" rx="4"/>
+    <rect x="520" y="128" width="22" height="147" rx="4"/>
+    <rect x="552" y="96" width="22" height="179" rx="4"/>
+    <rect x="584" y="160" width="22" height="115" rx="4"/>
+  </g>
+  <rect y="275" width="640" height="85" fill="#021a0d" fill-opacity="0.65"/>
+  <text x="36" y="76" fill="#6ee7b7" font-family="system-ui, sans-serif" font-size="14" font-weight="700" letter-spacing="4">HIP-HOP · LIVE</text>
+  <text x="36" y="146" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="38" font-weight="800">Desi Frequency</text>
+  <text x="36" y="186" fill="#d1fae5" font-family="system-ui, sans-serif" font-size="20" font-weight="500">Karan Verma &amp; Bassline</text>
+  <text x="36" y="324" fill="#34d399" font-family="system-ui, sans-serif" font-size="14" font-weight="600" letter-spacing="2">SALT LAKE AMPHITHEATRE · KOLKATA</text>
+</svg>

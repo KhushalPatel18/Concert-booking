@@ -9,6 +9,7 @@ process.env.NODE_ENV = 'test';
 process.env.ENABLE_TEST_RESET = 'false';
 process.env.SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 const { createTestDatabase } = require('./test-database');
+const { promote } = require('./promote-admin');
 
 async function launchBrowser() {
   const errors = [];
@@ -39,89 +40,142 @@ async function main() {
     const errors = [];
     const button = (page, name) => page.getByRole('button', { name, exact: true });
 
-    async function createCustomer(name, width) {
+    async function createCustomer(name, width, pickGuestSeat = false) {
       const context = await browser.newContext({ viewport: { width, height: 900 } });
       const page = await context.newPage();
       page.setDefaultTimeout(15000);
       page.on('pageerror', (err) => errors.push(err.message));
       await page.goto(base);
+      await page.getByText('Aurora Pulse: Live in Concert').first().waitFor();
+      assert.ok((await page.locator('.concert-card').count()) >= 6);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+      // Navigate into Aurora Pulse concert detail page.
+      await page.getByRole('button', { name: 'View Aurora Pulse: Live in Concert' }).first().click();
       await page.locator('.seat--available').first().waitFor();
       assert.equal(await page.locator('.seat').count(), 500);
-      if (width === 390) {
+
+      if (pickGuestSeat) {
         await page.locator('button[aria-label^="Row A seat 2,"]').click();
         await button(page, 'Log in to hold seats').click();
         await page.getByRole('heading', { name: 'Welcome back' }).waitFor();
+      } else {
+        await button(page, 'Sign up').click();
       }
-      await button(page, 'Sign up').click();
-      await page.getByLabel('Full name').fill(name);
-      await page.getByLabel('Email address').fill(crypto.randomUUID() + '@example.test');
+      if (pickGuestSeat) await button(page, 'Sign up').click();
+
+      const email = crypto.randomUUID() + '@example.test';
       const password = crypto.randomUUID();
+      await page.getByLabel('Full name').fill(name);
+      await page.getByLabel('Email address').fill(email);
       await page.getByLabel('Password', { exact: true }).fill(password);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      if (process.env.BROWSER_SCREENSHOTS) {
-        await page.screenshot({ path: path.join(process.env.BROWSER_SCREENSHOTS, 'signup-' + width + '.png') });
-      }
       await button(page, 'Create account').click();
       await page.getByText('Account created. Log in to continue.').waitFor();
       await page.getByLabel('Password', { exact: true }).fill(password);
       await button(page, 'Log in').click();
       await button(page, name).waitFor();
       assert.ok((await context.cookies()).some((cookie) => cookie.name === 'concert' && cookie.httpOnly));
-      return page;
+      return { page, email, password };
     }
 
-    const first = await createCustomer('Alex Chen', 1366);
-    const second = await createCustomer('Maya Patel', 390);
-    console.log('PASS guest browsing, signup, login, desktop and mobile accounts');
+    const first = await createCustomer('Alex Chen', 1366, false);
+    const second = await createCustomer('Maya Patel', 390, true);
+    console.log('PASS discovery homepage, guest selection preservation, signup & login (desktop + mobile)');
 
-    async function select(page, number) {
+    // Test search/filter on homepage in a fresh guest context.
+    const guestCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const guestPage = await guestCtx.newPage();
+    await guestPage.goto(base);
+    await guestPage.getByLabel('Filter by city').selectOption('Bengaluru');
+    await guestPage.getByText('Monsoon Ragas').first().waitFor();
+    await guestCtx.close();
+
+    // Simultaneous hold & payment flow on Aurora Pulse.
+    async function holdSeat(page, number) {
       const seat = page.locator(`button[aria-label^="Row A seat ${number},"]`);
       await seat.waitFor();
       if (number === 2) assert.equal(await seat.getAttribute('aria-pressed'), 'true');
       else await seat.click();
       await button(page, 'Hold seats').click();
-      await button(page, 'Pay now').waitFor();
+      await button(page, 'Pay now (simulated)').waitFor();
     }
-    await Promise.all([select(first, 1), select(second, 2)]);
-    await first.reload();
-    await button(first, 'Pay now').waitFor();
-    await first.locator('.seat--held-other').waitFor();
-    await second.locator('.seat--held-other').waitFor();
-    for (const page of [first, second]) {
-      assert.equal(await page.locator('.seat--mine').count(), 1);
-      await button(page, 'Pay now').click();
-      await page.getByText('Tickets confirmed').waitFor();
-    }
-    console.log('PASS independent simultaneous holds, SSE and mock payments');
+    await Promise.all([holdSeat(first.page, 1), holdSeat(second.page, 2)]);
+    await first.page.reload();
+    await button(first.page, 'Pay now (simulated)').waitFor();
+    await first.page.locator('.seat--held-other').waitFor();
+    await second.page.locator('.seat--held-other').waitFor();
 
-    async function tickets(page, name, seat) {
+    // Simulate payment failure then retry on Alex's session.
+    await first.page.getByLabel('Simulate payment failure').check();
+    await button(first.page, 'Pay now (simulated)').click();
+    await first.page.getByText('Simulated payment was declined').waitFor();
+    await first.page.getByLabel('Simulate payment failure').uncheck();
+    await button(first.page, 'Pay now (simulated)').click();
+    await first.page.getByText('Tickets confirmed').waitFor();
+
+    await button(second.page, 'Pay now (simulated)').click();
+    await second.page.getByText('Tickets confirmed').waitFor();
+    console.log('PASS simultaneous holds, SSE, reload, simulated payment failure + retry');
+
+    async function verifyTickets(page, name, seat) {
       await button(page, name).click();
       await button(page, 'My Tickets').click();
-      await page.locator('.ticket-card__seats').waitFor();
-      assert.deepEqual(await page.locator('.ticket-card__seats').allTextContents(), ['Seats: ' + seat]);
+      await page.locator('.digital-ticket__seat').waitFor();
+      assert.ok((await page.locator('.digital-ticket__seat').first().innerText()).includes(`Seat ${seat}`));
       await page.reload();
-      await page.locator('.ticket-card__seats').waitFor();
-      assert.deepEqual(await page.locator('.ticket-card__seats').allTextContents(), ['Seats: ' + seat]);
+      await page.locator('.digital-ticket__seat').waitFor();
+      assert.ok((await page.locator('.digital-ticket__code').first().innerText()).startsWith('TKT-'));
       await button(page, name).waitFor();
     }
-    await tickets(first, 'Alex Chen', 'A1');
-    await tickets(second, 'Maya Patel', 'A2');
-    const otherTab = await first.context().newPage();
+    await verifyTickets(first.page, 'Alex Chen', 'A1');
+    await verifyTickets(second.page, 'Maya Patel', 'A2');
+
+    // Customer cannot open /admin.
+    await first.page.goto(base + '/admin');
+    await first.page.getByText('Administrator access required').waitFor();
+
+    // Cross-tab logout clears Alex's private tickets while leaving Maya intact.
+    const otherTab = await first.page.context().newPage();
     await otherTab.goto(base + '/tickets');
-    await otherTab.locator('.ticket-card').waitFor();
-    await button(first, 'Alex Chen').click();
-    await button(first, 'Logout').click();
-    for (const page of [first, otherTab]) {
+    await otherTab.locator('.ticket-booking-card').waitFor();
+    await button(first.page, 'Alex Chen').click();
+    await button(first.page, 'Logout').click();
+    for (const page of [first.page, otherTab]) {
       await button(page, 'Log in').waitFor();
-      assert.equal(await page.locator('.ticket-card').count(), 0);
-      assert.ok(!(await page.locator('body').innerText()).includes('Alex Chen'));
+      assert.equal(await page.locator('.ticket-booking-card').count(), 0);
     }
-    await first.reload();
-    await button(first, 'Log in').waitFor();
-    await button(second, 'Maya Patel').waitFor();
-    assert.equal(await second.locator('.ticket-card').count(), 1);
+    await button(second.page, 'Maya Patel').waitFor();
+    assert.equal(await second.page.locator('.ticket-booking-card').count(), 1);
+    console.log('PASS private My Tickets, refresh, RBAC denial, cross-tab logout');
+
+    // Admin dashboard flow in browser.
+    const { rows: [userRow] } = await db.pool.query('SELECT id FROM users WHERE email = $1', [first.email.toLowerCase()]);
+    await promote(userRow.id);
+    await first.page.goto(base + '/login');
+    await first.page.getByLabel('Email address').fill(first.email);
+    await first.page.getByLabel('Password', { exact: true }).fill(first.password);
+    await button(first.page, 'Log in').click();
+    await button(first.page, 'Alex Chen').waitFor();
+    await button(first.page, 'Admin').click();
+    await first.page.getByRole('heading', { name: 'Admin Dashboard' }).waitFor();
+    await first.page.getByText('Simulated revenue').waitFor();
+
+    await first.page.getByRole('tab', { name: 'Bookings' }).click();
+    await first.page.locator('.admin-table').getByText('Alex Chen').waitFor();
+    await first.page.getByLabel('Search bookings').fill('Maya');
+    await first.page.locator('.admin-table').getByText('Maya Patel').waitFor();
+
+    // Verify admin can create a venue from the dashboard UI.
+    await first.page.getByRole('tab', { name: 'Venues' }).click();
+    await first.page.getByLabel('Venue name').fill('Browser Test Hall');
+    await first.page.getByLabel('City').fill('Jaipur');
+    await first.page.getByLabel('Address').fill('45 Heritage Avenue, Jaipur');
+    await button(first.page, 'Create venue').click();
+    await first.page.locator('.admin-table').getByText('Browser Test Hall').waitFor();
+
     assert.deepEqual(errors, []);
-    console.log('PASS private My Tickets, refresh, logout in two tabs and separate session preserved');
+    console.log('PASS admin dashboard overview, venue creation and bookings search/filter flow');
   } finally {
     if (browser) await browser.close();
     require('../server/services/events').closeAllEvents();

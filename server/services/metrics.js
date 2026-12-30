@@ -1,4 +1,4 @@
-const { getClientCount } = require('./events');
+const { getClientCount, getClientCountsByShow } = require('./events');
 const { readIntegrity } = require('./stats');
 
 const LATENCY_WINDOW_MS = 5 * 60 * 1000;
@@ -56,7 +56,10 @@ function metricsMiddleware(req, res, next) {
     }
 
     const cleanPath = (req.originalUrl || '').split('?')[0];
-    if (req.method === 'POST' && cleanPath === '/api/holds') {
+    if (
+      req.method === 'POST' &&
+      (cleanPath === '/api/holds' || /^\/api\/shows\/[^/]+\/holds$/.test(cleanPath))
+    ) {
       state.holdAttempts += 1;
       if (status === 409) {
         state.holdConflicts += 1;
@@ -94,6 +97,7 @@ async function getMetrics() {
       pay: summarizeLatencies(state.payLatencies, now),
     },
     sseClients: getClientCount(),
+    sseClientsByShow: getClientCountsByShow(),
     oversell,
     integrityOk: stats.ok,
   };

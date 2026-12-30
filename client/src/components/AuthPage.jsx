@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { authRequest } from '../api.js';
 
-export default function AuthPage({ mode, csrfToken, navigate, onLogin }) {
+export default function AuthPage({ mode, csrfToken, returnTo, navigate, onLogin }) {
   const signup = mode === 'signup';
   const [email, setEmail] = useState('');
   const [visible, setVisible] = useState(false);
@@ -38,8 +38,8 @@ export default function AuthPage({ mode, csrfToken, navigate, onLogin }) {
   return (
     <main className="auth-page">
       <div className="auth-shell">
-        <button className="auth-back" onClick={() => navigate('/')}>
-          <span aria-hidden="true">←</span> Back to seats
+        <button className="auth-back" onClick={() => navigate(returnTo || '/')}>
+          <span aria-hidden="true">←</span> {returnTo && returnTo !== '/' ? 'Back to concert' : 'Back to concerts'}
         </button>
         <section className="auth-card" aria-labelledby="account-title">
           <div className="auth-brand">
@@ -47,13 +47,13 @@ export default function AuthPage({ mode, csrfToken, navigate, onLogin }) {
               <g transform="rotate(-15 14 14)" stroke="currentColor" strokeWidth="1.8">
                 <path d="M3 6h22v5a3 3 0 0 0 0 6v5H3v-5a3 3 0 0 0 0-6Z" strokeLinejoin="round" />
                 <path d="M18 7v14" strokeDasharray="2 2" />
-                <path d="M8 14h6m-3-3v6" strokeLinecap="round"/>
+                <path d="M8 14h6m-3-3v6" strokeLinecap="round" />
               </g>
             </svg>
-            Concert Seat Booking
+            Concert Booking Platform
           </div>
           <h1 id="account-title">{signup ? 'Create your account' : 'Welcome back'}</h1>
-          <p>{signup ? 'Save your reservations and tickets in one place.' : 'Log in to hold seats and view your tickets.'}</p>
+          <p>{signup ? 'Save your reservations and digital tickets in one place.' : 'Log in to hold seats, check out, and view your tickets.'}</p>
           {created && !signup && <div className="auth-success" role="status">Account created. Log in to continue.</div>}
           <form key={mode} onSubmit={submit}>
             {signup && <label>Full name

@@ -1,12 +1,7 @@
 import { useMemo, useState } from 'react';
 import Seat from './Seat.jsx';
-import { getTierForPrice } from '../tiers.js';
-
-const inrWholeFormatter = new Intl.NumberFormat('en-IN', {
-  style: 'currency',
-  currency: 'INR',
-  maximumFractionDigits: 0,
-});
+import { getTierForSeat } from '../tiers.js';
+import { formatPaiseWhole } from '../format.js';
 
 export default function SeatGrid({
   seats,
@@ -15,6 +10,7 @@ export default function SeatGrid({
   maxSeats,
   isLoading,
   isSuggesting,
+  bookingDisabled,
   suggestionNote,
   onToggleSeat,
   onSuggestSeats,
@@ -38,35 +34,35 @@ export default function SeatGrid({
     let available = 0;
     let held = 0;
     let sold = 0;
+    let blocked = 0;
     let soldMine = 0;
     for (const s of seats) {
       if (s.status === 'AVAILABLE') available += 1;
       else if (s.status === 'HELD') held += 1;
+      else if (s.status === 'BLOCKED') blocked += 1;
       else if (s.status === 'SOLD') {
         sold += 1;
         if (mySoldSeatSet.has(s.id)) soldMine += 1;
       }
     }
-    return { available, held, sold, soldMine };
+    return { available, held, sold, blocked, soldMine };
   }, [seats, mySoldSeatSet]);
 
-  // Derive the tier legend dynamically from actual database prices.
+  // Derive tier legend directly from PostgreSQL show tier metadata & current seat prices.
   const tierLegend = useMemo(() => {
     const seen = new Map();
     for (const seat of seats) {
-      const tier = getTierForPrice(seat.pricePaise);
-      if (!seen.has(tier.key)) {
-        seen.set(tier.key, {
+      const tier = getTierForSeat(seat);
+      const mapKey = `${seat.tierId || tier.key}:${seat.pricePaise}`;
+      if (!seen.has(mapKey)) {
+        seen.set(mapKey, {
           key: tier.key,
           label: tier.label,
           pricePaise: seat.pricePaise,
         });
       }
     }
-    const order = ['premium', 'standard', 'economy'];
-    return Array.from(seen.values()).sort(
-      (a, b) => order.indexOf(a.key) - order.indexOf(b.key)
-    );
+    return Array.from(seen.values()).sort((a, b) => b.pricePaise - a.pricePaise);
   }, [seats]);
 
   return (
@@ -82,29 +78,27 @@ export default function SeatGrid({
             Selected ({selectedSet.size})
           </span>
           <span className="legend__item">
-            <span className="legend__swatch legend__swatch--mine" aria-hidden="true">
-              ●
-            </span>
+            <span className="legend__swatch legend__swatch--mine" aria-hidden="true">●</span>
             Held by you
           </span>
           <span className="legend__item">
-            <span className="legend__swatch legend__swatch--held-other" aria-hidden="true">
-              H
-            </span>
+            <span className="legend__swatch legend__swatch--held-other" aria-hidden="true">H</span>
             Held by other ({counts.held})
           </span>
           <span className="legend__item">
-            <span className="legend__swatch legend__swatch--sold" aria-hidden="true">
-              ×
-            </span>
+            <span className="legend__swatch legend__swatch--sold" aria-hidden="true">×</span>
             Sold ({counts.sold})
           </span>
           <span className="legend__item">
-            <span className="legend__swatch legend__swatch--sold-mine" aria-hidden="true">
-              ✓
-            </span>
+            <span className="legend__swatch legend__swatch--sold-mine" aria-hidden="true">✓</span>
             Bought by you ({counts.soldMine})
           </span>
+          {counts.blocked > 0 ? (
+            <span className="legend__item">
+              <span className="legend__swatch legend__swatch--blocked" aria-hidden="true">–</span>
+              Unavailable ({counts.blocked})
+            </span>
+          ) : null}
         </div>
 
         <form
@@ -121,7 +115,7 @@ export default function SeatGrid({
             id="finder-count"
             className="finder__select"
             value={findCount}
-            disabled={isSuggesting}
+            disabled={isSuggesting || bookingDisabled}
             onChange={(e) => setFindCount(Number(e.target.value))}
           >
             {Array.from({ length: maxSeats }, (_, idx) => idx + 1).map((n) => (
@@ -133,7 +127,7 @@ export default function SeatGrid({
           <button
             type="submit"
             className="btn btn--secondary btn--sm"
-            disabled={isSuggesting || isLoading}
+            disabled={isSuggesting || isLoading || bookingDisabled}
           >
             {isSuggesting ? 'Finding...' : `Find best ${findCount} seats together`}
           </button>
@@ -143,12 +137,12 @@ export default function SeatGrid({
       {tierLegend.length > 0 ? (
         <div className="tier-legend" aria-label="Price tiers">
           {tierLegend.map((tier) => (
-            <span key={tier.key} className="tier-legend__item">
+            <span key={`${tier.label}-${tier.pricePaise}`} className="tier-legend__item">
               <span
                 className={`tier-legend__swatch tier-legend__swatch--${tier.key}`}
                 aria-hidden="true"
               />
-              {tier.label}: {inrWholeFormatter.format(tier.pricePaise / 100)}
+              {tier.label}: {formatPaiseWhole(tier.pricePaise)}
             </span>
           ))}
         </div>
@@ -166,6 +160,8 @@ export default function SeatGrid({
 
       {isLoading && seats.length === 0 ? (
         <p className="grid-loading">Loading seats...</p>
+      ) : seats.length === 0 ? (
+        <p className="grid-loading">No seats are configured for this show.</p>
       ) : (
         <div className="grid-scroll">
           <div className="seat-rows">
@@ -182,10 +178,14 @@ export default function SeatGrid({
                       row={seat.row}
                       number={seat.number}
                       pricePaise={seat.pricePaise}
+                      tierId={seat.tierId}
+                      tierKey={seat.tierKey}
+                      tierName={seat.tierName}
                       status={seat.status}
                       mine={seat.mine}
                       isSelected={selectedSet.has(seat.id)}
                       isBoughtByMe={mySoldSeatSet.has(seat.id)}
+                      bookingDisabled={bookingDisabled}
                       onToggle={onToggleSeat}
                     />
                   ))}

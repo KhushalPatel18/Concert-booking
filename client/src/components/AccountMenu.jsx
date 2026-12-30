@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
-export default function AccountMenu({ user, disabled, onTickets, onLogout }) {
+export default function AccountMenu({ user, disabled, onTickets, onAdmin, onLogout }) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -39,8 +39,13 @@ export default function AccountMenu({ user, disabled, onTickets, onLogout }) {
 
   return (
     <div className="account" ref={menu}>
-      <button className="account-toggle" type="button" aria-expanded={open}
-        onClick={() => setOpen(!open)} ref={toggle}>
+      <button
+        className="account-toggle"
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        ref={toggle}
+      >
         <span className="account-avatar" aria-hidden="true">{user.fullName[0].toUpperCase()}</span>
         <span className="account-name">{user.fullName}</span>
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
@@ -52,9 +57,15 @@ export default function AccountMenu({ user, disabled, onTickets, onLogout }) {
           <div className="account-details">
             <strong>{user.fullName}</strong>
             <span>{user.email}</span>
+            {user.role === 'admin' ? <span className="role-pill">Admin</span> : null}
           </div>
           <button onClick={() => { setOpen(false); onTickets(); }}>My Tickets</button>
-          <button disabled={pending || disabled} onClick={logout}>{pending ? 'Logging out…' : 'Logout'}</button>
+          {user.role === 'admin' ? (
+            <button onClick={() => { setOpen(false); onAdmin(); }}>Admin Dashboard</button>
+          ) : null}
+          <button disabled={pending || disabled} onClick={logout}>
+            {pending ? 'Logging out…' : 'Logout'}
+          </button>
           {error && <p role="alert">{error}</p>}
         </div>
       )}

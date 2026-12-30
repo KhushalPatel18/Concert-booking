@@ -4,6 +4,7 @@ const { requireUser, requireCsrf } = require('../middleware/user');
 const { runIdempotent } = require('../services/idempotency');
 const { bumpVersion } = require('../services/events');
 const {
+  validateShowId,
   validateHoldInput,
   validatePayInput,
   createHoldInTx,
@@ -14,7 +15,7 @@ const {
 const router = express.Router();
 
 function sendIdempotentResult(res, result) {
-  if (result.changed) bumpVersion();
+  if (result.changed) bumpVersion(result.showId);
   if (result.replay) {
     res.set('Idempotent-Replay', 'true');
   }
@@ -24,7 +25,7 @@ function sendIdempotentResult(res, result) {
 router.post('/', requireUser, requireCsrf, asyncRoute(async (req, res) => {
   const result = await runIdempotent(
     req,
-    (client) => createHoldInTx(client, req.userId, req.body.seatIds),
+    (client) => createHoldInTx(client, req.userId, req.body.seatIds, validateShowId(req.body.showId)),
     { validate: (r) => validateHoldInput(r.body) }
   );
   return sendIdempotentResult(res, result);

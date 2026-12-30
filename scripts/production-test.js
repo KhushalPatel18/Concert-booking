@@ -3,8 +3,6 @@ const crypto = require('node:crypto');
 const { once } = require('node:events');
 const { createClient } = require('./test-client');
 
-// Exercise production middleware only. The same local-only database guard
-// applies here as in the concurrency and browser tests.
 process.env.NODE_ENV = 'production';
 process.env.ENABLE_TEST_RESET = 'true';
 process.env.TRUST_PROXY_HOPS = '0';
@@ -23,6 +21,10 @@ async function main() {
     await once(server, 'listening');
     const client = createClient('http://127.0.0.1:' + server.address().port);
     const guest = await client.guest();
+
+    assert.equal((await client.api('GET', '/api/concerts')).status, 200);
+    assert.equal((await client.api('GET', '/api/admin/overview')).status, 401);
+
     const body = {
       fullName: 'Production Test', email: 'customer@example.test', password: crypto.randomUUID(),
     };
@@ -43,13 +45,14 @@ async function main() {
     const user = { cookie: raw.split(';')[0], ...login.body };
     assert.equal(user.user.role, 'admin');
     assert.equal((await client.api('GET', '/api/metrics', { user })).status, 200);
+    assert.equal((await client.api('GET', '/api/admin/overview', { user })).status, 200);
     assert.equal((await client.api('POST', '/api/reset', { user })).status, 404);
     const limited = await client.api('POST', '/api/auth/login', {
       user, body, headers: { 'X-Forwarded-For': '192.0.2.1' },
     });
     assert.equal(limited.status, 429);
     assert.ok(Number(limited.headers.get('retry-after')) > 0);
-    console.log('PASS production reset unavailable to admin, auth IP limit and Retry-After');
+    console.log('PASS production admin API gated, reset unavailable, auth IP limit and Retry-After');
   } finally {
     server?.close();
     server?.closeAllConnections();

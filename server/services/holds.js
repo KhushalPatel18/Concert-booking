@@ -1,14 +1,35 @@
 const crypto = require('crypto');
 const config = require('../config');
+const { DEFAULT_SHOW_ID } = require('../constants');
 const { nowMs } = require('../db');
 const { AppError, errorResult } = require('../errors');
 const { processMockPayment } = require('./payments');
 
 const SEAT_ID_PATTERN = /^[A-Z]+[1-9]\d*$/;
+const SHOW_ID_PATTERN = /^[A-Za-z0-9_-]{1,120}$/;
 
-function validateHoldInput(body) {
+function validateShowId(rawShowId) {
+  if (rawShowId === undefined || rawShowId === null || rawShowId === '') {
+    return DEFAULT_SHOW_ID;
+  }
+  if (typeof rawShowId !== 'string' || !SHOW_ID_PATTERN.test(rawShowId)) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Invalid showId');
+  }
+  return rawShowId;
+}
+
+function validateHoldInput(body, routeShowId) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Request body must be a JSON object');
+  }
+
+  if (routeShowId !== undefined) {
+    validateShowId(routeShowId);
+    if (body.showId !== undefined && body.showId !== routeShowId) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Body showId must match route showId');
+    }
+  } else if (body.showId !== undefined) {
+    validateShowId(body.showId);
   }
 
   const { seatIds } = body;
@@ -44,19 +65,69 @@ function validatePayInput(body) {
   }
 }
 
-// Lock only the requested seats, always in venue order. In READ COMMITTED a
-// waiting FOR UPDATE returns the latest row, including its current deadline.
-// Never expand this lock set to the other seats of a previous, expired hold.
-async function createHoldInTx(client, userId, seatIds) {
-  // Serialize different keys and different sessions for the same customer,
-  // even when the requested seat sets do not overlap. NO KEY UPDATE is
-  // compatible with the FK checks performed by payment and replay inserts.
-  await client.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId]);
+function generateBookingReference() {
+  const year = new Date().getUTCFullYear();
+  return `CB-${year}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+}
+
+function generateTicketCode() {
+  return `TKT-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+}
+
+// Lock order across the entire backend:
+//   createHoldInTx: idempotency advisory lock -> (userId, showId) advisory lock -> show FOR SHARE -> seats ORDER BY row_label, number FOR UPDATE
+//   payHoldInTx:    idempotency advisory lock -> hold FOR UPDATE -> show FOR SHARE -> seats ORDER BY row_label, number FOR UPDATE
+//   releaseHoldInTx: idempotency advisory lock -> hold FOR UPDATE -> seats ORDER BY row_label, number FOR UPDATE
+//   admin show edits: show FOR UPDATE -> seats ORDER BY row_label, number FOR UPDATE (never locks holds FOR UPDATE)
+//   sweeper:        holds FOR UPDATE SKIP LOCKED -> seats ORDER BY show_id, row_label, number FOR UPDATE
+async function createHoldInTx(client, userId, seatIds, showId = DEFAULT_SHOW_ID) {
+  const targetShowId = validateShowId(showId);
+
+  // Serialize different keys and sessions for the SAME customer in the SAME show,
+  // allowing the same customer to hold seats concurrently in DIFFERENT shows.
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 42))', [
+    JSON.stringify([userId, targetShowId]),
+  ]);
+  await client.query('SELECT id FROM users WHERE id = $1 FOR KEY SHARE', [userId]);
+
+  const { rows: [show] } = await client.query(`
+    SELECT sh.id, sh.status AS show_status, sh.booking_opens_at, sh.booking_closes_at,
+           e.status AS event_status
+    FROM shows sh
+    JOIN events e ON e.id = sh.event_id
+    WHERE sh.id = $1
+    FOR SHARE OF sh
+  `, [targetShowId]);
+  if (!show || show.event_status === 'DRAFT' || show.event_status === 'ARCHIVED' || show.show_status === 'ARCHIVED') {
+    return errorResult(404, 'NOT_FOUND', `Show ${targetShowId} not found`);
+  }
+
+  const preNow = await nowMs(client);
+  const opensMs = new Date(show.booking_opens_at).getTime();
+  const closesMs = new Date(show.booking_closes_at).getTime();
+  if (show.event_status === 'CANCELLED' || show.show_status === 'CANCELLED') {
+    return errorResult(409, 'SHOW_UNAVAILABLE', 'This show has been cancelled and cannot be booked.');
+  }
+  if (show.show_status === 'SOLD_OUT') {
+    return errorResult(409, 'SHOW_UNAVAILABLE', 'This show is sold out.');
+  }
+  if (preNow < opensMs) {
+    return errorResult(409, 'SHOW_UNAVAILABLE', 'Booking for this show has not opened yet.');
+  }
+  if (preNow > closesMs) {
+    return errorResult(409, 'SHOW_UNAVAILABLE', 'The booking window for this show has closed.');
+  }
+  if (show.show_status !== 'ON_SALE') {
+    return errorResult(409, 'SHOW_UNAVAILABLE', 'This show is not currently open for booking.');
+  }
+
   const { rows: seats } = await client.query(`
     SELECT id, price, status, hold_expires_at
-    FROM seats WHERE id = ANY($1::text[])
-    ORDER BY row_label, number FOR UPDATE
-  `, [seatIds]);
+    FROM seats
+    WHERE show_id = $1 AND id = ANY($2::text[])
+    ORDER BY row_label, number
+    FOR UPDATE
+  `, [targetShowId, seatIds]);
   const byId = new Map(seats.map((seat) => [seat.id, seat]));
   const missing = seatIds.filter((id) => !byId.has(id));
   if (missing.length) {
@@ -65,9 +136,17 @@ async function createHoldInTx(client, userId, seatIds) {
 
   // Sample the database clock after any lock wait, never at BEGIN.
   const now = await nowMs(client);
+  if (now > closesMs) {
+    return errorResult(409, 'SHOW_UNAVAILABLE', 'The booking window for this show has closed.');
+  }
+
   const unavailableSeatIds = seatIds.filter((id) => {
     const seat = byId.get(id);
-    return seat.status === 'SOLD' || (seat.status === 'HELD' && seat.hold_expires_at > now);
+    return (
+      seat.status === 'SOLD' ||
+      seat.status === 'BLOCKED' ||
+      (seat.status === 'HELD' && seat.hold_expires_at > now)
+    );
   });
   if (unavailableSeatIds.length) {
     return errorResult(
@@ -79,33 +158,35 @@ async function createHoldInTx(client, userId, seatIds) {
   }
 
   const active = await client.query(`
-    SELECT 1 FROM holds WHERE user_id = $1 AND status = 'ACTIVE' AND expires_at > $2
+    SELECT 1 FROM holds
+    WHERE user_id = $1 AND show_id = $2 AND status = 'ACTIVE' AND expires_at > $3
     LIMIT 1
-  `, [userId, now]);
+  `, [userId, targetShowId, now]);
   if (active.rowCount) {
-    return errorResult(409, 'ACTIVE_HOLD_EXISTS', 'Pay for or release your current hold first.');
+    return errorResult(409, 'ACTIVE_HOLD_EXISTS', 'Pay for or release your current hold for this show first.');
   }
 
   const holdId = `hold_${crypto.randomUUID()}`;
   const expiresAt = now + config.HOLD_TTL_SECONDS * 1000;
   const totalPaise = seats.reduce((sum, seat) => sum + seat.price, 0);
   await client.query(`
-    INSERT INTO holds (id, user_id, status, expires_at, total, created_at)
-    VALUES ($1, $2, 'ACTIVE', $3, $4, $5)
-  `, [holdId, userId, expiresAt, totalPaise, now]);
+    INSERT INTO holds (id, show_id, user_id, status, expires_at, total, created_at)
+    VALUES ($1, $2, $3, 'ACTIVE', $4, $5, $6)
+  `, [holdId, targetShowId, userId, expiresAt, totalPaise, now]);
   await client.query(`
-    INSERT INTO hold_seats (hold_id, seat_id)
-    SELECT $1, unnest($2::text[])
-  `, [holdId, seatIds]);
+    INSERT INTO hold_seats (hold_id, show_id, seat_id)
+    SELECT $1, $2, unnest($3::text[])
+  `, [holdId, targetShowId, seatIds]);
   await client.query(`
     UPDATE seats SET status = 'HELD', hold_id = $1, hold_expires_at = $2
-    WHERE id = ANY($3::text[])
-  `, [holdId, expiresAt, seatIds]);
+    WHERE show_id = $3 AND id = ANY($4::text[])
+  `, [holdId, expiresAt, targetShowId, seatIds]);
 
   return {
     status: 201,
     changed: true,
-    body: { holdId, seatIds, totalPaise, expiresAt, serverTime: now },
+    showId: targetShowId,
+    body: { holdId, showId: targetShowId, seatIds, totalPaise, expiresAt, serverTime: now },
   };
 }
 
@@ -127,13 +208,27 @@ async function lockOwnedHold(client, userId, holdId, cancelling = false) {
   }
   if (hold.status !== 'ACTIVE') return { hold };
 
+  let show = null;
+  if (!cancelling) {
+    const showRes = await client.query(`
+      SELECT sh.status AS show_status, e.status AS event_status
+      FROM shows sh
+      JOIN events e ON e.id = sh.event_id
+      WHERE sh.id = $1
+      FOR SHARE OF sh
+    `, [hold.show_id]);
+    show = showRes.rows[0] || null;
+  }
+
   const { rows: seats } = await client.query(`
     SELECT s.id, s.price, s.status, s.hold_id
-    FROM hold_seats hs JOIN seats s ON s.id = hs.seat_id
-    WHERE hs.hold_id = $1
-    ORDER BY s.row_label, s.number FOR UPDATE OF s
-  `, [holdId]);
-  return { hold, seats };
+    FROM hold_seats hs
+    JOIN seats s ON s.show_id = hs.show_id AND s.id = hs.seat_id
+    WHERE hs.hold_id = $1 AND hs.show_id = $2
+    ORDER BY s.row_label, s.number
+    FOR UPDATE OF s
+  `, [holdId, hold.show_id]);
+  return { hold, show, seats };
 }
 
 // Call only with the relevant hold and seat rows locked. A former member
@@ -146,7 +241,7 @@ async function freeHeldSeats(client, holdIds) {
 }
 
 async function payHoldInTx(client, userId, holdId, simulateFail = false) {
-  const { hold, seats, error } = await lockOwnedHold(client, userId, holdId);
+  const { hold, show, seats, error } = await lockOwnedHold(client, userId, holdId);
   if (error) return error;
 
   const now = await nowMs(client);
@@ -156,13 +251,26 @@ async function payHoldInTx(client, userId, holdId, simulateFail = false) {
       await client.query("UPDATE holds SET status = 'EXPIRED' WHERE id = $1", [holdId]);
       await freeHeldSeats(client, [holdId]);
       expired.changed = true;
+      expired.showId = hold.show_id;
     }
     return expired;
+  }
+
+  if (
+    !show ||
+    show.event_status === 'CANCELLED' ||
+    show.event_status === 'ARCHIVED' ||
+    show.event_status === 'DRAFT' ||
+    show.show_status === 'CANCELLED' ||
+    show.show_status === 'ARCHIVED'
+  ) {
+    return errorResult(409, 'SHOW_UNAVAILABLE', 'This show is no longer available for payment.');
   }
 
   if (!seats.length || seats.some((seat) => seat.status !== 'HELD' || seat.hold_id !== holdId)) {
     throw new Error('Active hold no longer owns all its seats');
   }
+
   const payment = processMockPayment({ simulateFail });
   if (!payment.ok) {
     return errorResult(402, 'PAYMENT_FAILED', 'Mock payment was declined');
@@ -170,23 +278,38 @@ async function payHoldInTx(client, userId, holdId, simulateFail = false) {
 
   const seatIds = seats.map((seat) => seat.id);
   const bookingIds = seats.map(() => `bkg_${crypto.randomUUID()}`);
+  const ticketCodes = seats.map(() => generateTicketCode());
+  const bookingReference = generateBookingReference();
+
   await client.query(`
-    INSERT INTO bookings (id, hold_id, user_id, seat_id, price, created_at)
-    SELECT booking_id, $1, $2, seat_id, price, $3
-    FROM unnest($4::text[], $5::text[], $6::int[]) AS b(booking_id, seat_id, price)
-  `, [holdId, userId, now, bookingIds, seatIds, seats.map((seat) => seat.price)]);
+    INSERT INTO bookings (id, show_id, hold_id, user_id, seat_id, ticket_code, price, created_at)
+    SELECT booking_id, $1, $2, $3, seat_id, ticket_code, price, $4
+    FROM unnest($5::text[], $6::text[], $7::text[], $8::int[]) AS b(booking_id, seat_id, ticket_code, price)
+  `, [hold.show_id, holdId, userId, now, bookingIds, seatIds, ticketCodes, seats.map((seat) => seat.price)]);
   await client.query(`
     UPDATE seats SET status = 'SOLD', hold_expires_at = NULL
-    WHERE id = ANY($1::text[])
-  `, [seatIds]);
+    WHERE show_id = $1 AND id = ANY($2::text[])
+  `, [hold.show_id, seatIds]);
   await client.query(`
-    UPDATE holds SET status = 'PAID', payment_reference = $2 WHERE id = $1
-  `, [holdId, payment.reference]);
+    UPDATE holds SET status = 'PAID', payment_reference = $2, booking_reference = $3
+    WHERE id = $1
+  `, [holdId, payment.reference, bookingReference]);
 
   return {
     status: 200,
     changed: true,
-    body: { holdId, bookingIds, seatIds, totalPaise: hold.total, paymentReference: payment.reference },
+    showId: hold.show_id,
+    body: {
+      holdId,
+      showId: hold.show_id,
+      bookingReference,
+      bookingIds,
+      ticketCodes,
+      seatIds,
+      totalPaise: hold.total,
+      paymentReference: payment.reference,
+      simulated: true,
+    },
   };
 }
 
@@ -198,10 +321,11 @@ async function releaseHoldInTx(client, userId, holdId) {
     await client.query("UPDATE holds SET status = 'RELEASED' WHERE id = $1", [holdId]);
     await freeHeldSeats(client, [holdId]);
   }
-  return { status: 200, changed, body: { holdId, status: 'CANCELLED' } };
+  return { status: 200, changed, showId: hold.show_id, body: { holdId, showId: hold.show_id, status: 'CANCELLED' } };
 }
 
 module.exports = {
+  validateShowId,
   validateHoldInput,
   validatePayInput,
   createHoldInTx,

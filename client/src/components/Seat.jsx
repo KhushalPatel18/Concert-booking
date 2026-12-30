@@ -1,26 +1,25 @@
 import { memo } from 'react';
-import { getTierForPrice } from '../tiers.js';
-
-const inrWholeFormatter = new Intl.NumberFormat('en-IN', {
-  style: 'currency',
-  currency: 'INR',
-  maximumFractionDigits: 0,
-});
+import { getTierForSeat } from '../tiers.js';
+import { formatPaiseWhole } from '../format.js';
 
 function SeatComponent({
   id,
   row,
   number,
   pricePaise,
+  tierId,
+  tierKey,
+  tierName,
   status,
   mine,
   isSelected,
   isBoughtByMe,
+  bookingDisabled,
   onToggle,
 }) {
-  const isAvailable = status === 'AVAILABLE';
-  const priceLabel = inrWholeFormatter.format(pricePaise / 100);
-  const tier = getTierForPrice(pricePaise);
+  const isAvailable = status === 'AVAILABLE' && !bookingDisabled;
+  const priceLabel = formatPaiseWhole(pricePaise);
+  const tier = getTierForSeat({ tierId, tierKey, tierName, pricePaise });
 
   let stateClass = `seat--available seat--tier-${tier.key}`;
   let stateText = 'available';
@@ -36,6 +35,10 @@ function SeatComponent({
       stateText = 'sold';
       patternMark = '×';
     }
+  } else if (status === 'BLOCKED') {
+    stateClass = 'seat--blocked';
+    stateText = 'unavailable';
+    patternMark = '–';
   } else if (mine) {
     stateClass = 'seat--mine';
     stateText = 'held by you';
@@ -47,6 +50,9 @@ function SeatComponent({
   } else if (isSelected) {
     stateClass = `seat--available seat--tier-${tier.key} seat--selected`;
     stateText = 'selected';
+  } else if (bookingDisabled) {
+    stateClass = `seat--available seat--tier-${tier.key} seat--disabled`;
+    stateText = 'booking unavailable';
   }
 
   const label = `Row ${row} seat ${number}, ${tier.label}, ${priceLabel}, ${stateText}`;

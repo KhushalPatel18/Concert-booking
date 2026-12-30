@@ -9,6 +9,7 @@ async function testPaymentHistory(client, restart, ttlSeconds) {
   const hold = await client.hold(user, seatIds);
   assert.equal(hold.status, 201);
   const { holdId, expiresAt, serverTime, totalPaise } = hold.body;
+  assert.equal(hold.body.showId, 'show_default');
   assert.equal(totalPaise, 950000);
   assert.ok(Number.isSafeInteger(serverTime) && Number.isSafeInteger(expiresAt));
   assert.equal(expiresAt - serverTime, ttlSeconds * 1000);
@@ -29,7 +30,11 @@ async function testPaymentHistory(client, restart, ttlSeconds) {
   const payment = await client.pay(user, holdId, key);
   assert.equal(payment.status, 200);
   assert.equal(payment.body.totalPaise, totalPaise);
+  assert.equal(payment.body.simulated, true);
   assert.match(payment.body.paymentReference, /^pay_/);
+  assert.match(payment.body.bookingReference, /^CB-/);
+  assert.equal(payment.body.ticketCodes.length, 3);
+  payment.body.ticketCodes.forEach((code) => assert.match(code, /^TKT-/));
   assert.equal((await client.getStats()).body.bookings.revenuePaise, before + totalPaise);
 
   const history = async () => (await client.api('GET', '/api/bookings/mine', { user })).body.bookings;
@@ -37,19 +42,29 @@ async function testPaymentHistory(client, restart, ttlSeconds) {
   assert.equal(tickets.length, 1);
   const [ticket] = tickets;
   assert.equal(ticket.holdId, holdId);
+  assert.equal(ticket.showId, 'show_default');
+  assert.equal(ticket.bookingReference, payment.body.bookingReference);
+  assert.equal(ticket.paymentStatus, 'PAID');
+  assert.equal(ticket.simulatedPayment, true);
   assert.equal(ticket.totalPaise, totalPaise);
   assert.deepEqual(ticket.seatIds, seatIds);
   assert.deepEqual(ticket.seats.map((seat) => seat.pricePaise), [500000, 300000, 150000]);
+  assert.deepEqual(ticket.seats.map((seat) => seat.ticketCode), payment.body.ticketCodes);
+  assert.equal(ticket.event.id, 'evt_aurora_pulse');
+  assert.equal(ticket.show.venue.city, 'Mumbai');
   assert.equal(ticket.paymentReference, payment.body.paymentReference);
   assert.ok(Number.isSafeInteger(ticket.createdAt) && ticket.createdAt >= serverTime);
 
   await restart();
   assert.deepEqual(await history(), tickets);
+  const single = await client.api('GET', `/api/bookings/mine/${holdId}`, { user });
+  assert.equal(single.status, 200);
+  assert.deepEqual(single.body.booking, ticket);
   assert.equal((await client.getSeats(user)).body.seats[0].status, 'SOLD');
   const replay = await client.pay(user, holdId, key);
   assert.deepEqual(replay.body, payment.body);
   assert.equal(replay.headers.get('idempotent-replay'), 'true');
-  return '402 then 200, 950000 paise and receipt persisted';
+  return '402 then 200, refs, tickets, 950000 paise and restart persistence';
 }
 
 async function testLockWaitExpiry(client, pool) {
@@ -59,9 +74,8 @@ async function testLockWaitExpiry(client, pool) {
   let pending;
   try {
     await blocker.query('BEGIN');
-    await blocker.query("SELECT id FROM seats WHERE id = 'A3' FOR UPDATE");
+    await blocker.query("SELECT id FROM seats WHERE show_id = 'show_default' AND id = 'A3' FOR UPDATE");
     pending = client.pay(client.users[2], hold.body.holdId);
-    // Ensure the HTTP transaction actually reached the seat lock before expiry.
     let waiting = false;
     for (let i = 0; i < 40 && !waiting; i++) {
       await sleep(25);
@@ -105,7 +119,7 @@ async function testEventsAndReset(client, pool) {
   assert.equal((await reset()).status, 200);
   const suggestion = await client.api('GET', '/api/seats/suggest?count=4');
   assert.deepEqual(suggestion.body, {
-    seatIds: ['E24', 'E25', 'E26', 'E27'], row: 'E', totalPaise: 1200000,
+    showId: 'show_default', seatIds: ['E24', 'E25', 'E26', 'E27'], row: 'E', totalPaise: 1200000,
   });
 
   const stream = await fetch(client.baseUrl + '/api/events', { signal: AbortSignal.timeout(10000) });
@@ -126,8 +140,6 @@ async function testEventsAndReset(client, pool) {
   try {
     const initialVersion = Number((await event()).match(/version=(\d+)/)[1]);
     const reserve = () => client.hold(client.users[0], suggestion.body.seatIds, 'force-rollback');
-    // Reject the final write, after the hold and seat updates. A failed
-    // transaction must leave no hold, cached change, event or replay record.
     await pool.query(`
       ALTER TABLE idempotency_keys ADD CONSTRAINT reject_test_key CHECK (key <> 'force-rollback')
     `);
@@ -140,16 +152,16 @@ async function testEventsAndReset(client, pool) {
     const held = await reserve();
     assert.equal(held.status, 201);
     assert.deepEqual(JSON.parse((await event()).slice(6)), {
-      type: 'seats-changed', version: initialVersion + 1,
+      type: 'seats-changed', showId: 'show_default', version: initialVersion + 1,
     });
     assert.equal((await reserve()).headers.get('idempotent-replay'), 'true');
     const metrics = (await client.api('GET', '/api/metrics', { user: client.admin })).body;
     assert.equal(metrics.sseClients, 1);
     assert.equal(metrics.oversell, 0);
     assert.equal(metrics.integrityOk, true);
-    assert.deepEqual((await reset()).body, { ok: true, seats: 500 });
+    assert.deepEqual((await reset()).body, { ok: true, seats: 1220, defaultShowSeats: 500 });
     assert.equal(JSON.parse((await event()).slice(6)).version, initialVersion + 2);
-    assert.equal((await client.getStats()).body.seats.available, 500);
+    assert.equal((await client.getStats()).body.seats.available, 1220);
     assert.equal((await pool.query('SELECT count(*) AS n FROM idempotency_keys')).rows[0].n, 0);
   } finally {
     await reader.cancel();

@@ -4,24 +4,38 @@ import { clearAllPendingKeys } from './idempotency.js';
 import BookingApp from './App.jsx';
 import AuthPage from './components/AuthPage.jsx';
 
+function currentRoute() {
+  return window.location.pathname + window.location.search;
+}
+
 export default function SessionApp() {
   const [session, setSession] = useState(null);
-  const [page, setPage] = useState(window.location.pathname);
+  const [route, setRoute] = useState(currentRoute);
   const [error, setError] = useState('');
   const channel = useRef(null);
-  const selection = useRef([]);
+  const returnState = useRef({ returnTo: '/', showId: null, seatIds: [] });
   const generation = useRef(0);
   const activeUser = useRef(null);
 
-  const navigate = useCallback((path, selected) => {
-    if (selected) selection.current = selected;
-    window.history.pushState(null, '', path);
-    setPage(path);
+  const navigate = useCallback((path, intent = null, { replace = false } = {}) => {
+    if (intent && typeof intent === 'object') {
+      returnState.current = {
+        returnTo: intent.returnTo || '/',
+        showId: intent.showId || null,
+        seatIds: Array.isArray(intent.seatIds) ? intent.seatIds : [],
+      };
+    }
+    if (replace) {
+      window.history.replaceState(null, '', path);
+    } else {
+      window.history.pushState(null, '', path);
+    }
+    setRoute(path);
   }, []);
 
   function clearPrivateState() {
     clearAllPendingKeys();
-    selection.current = [];
+    returnState.current = { returnTo: '/', showId: null, seatIds: [] };
     activeUser.current = null;
   }
 
@@ -50,7 +64,7 @@ export default function SessionApp() {
     const check = () => {
       if (document.visibilityState === 'visible') refresh();
     };
-    const onBack = () => setPage(window.location.pathname);
+    const onBack = () => setRoute(currentRoute());
     const onShow = (event) => { if (event.persisted) invalidate(); };
     if ('BroadcastChannel' in window) {
       channel.current = new BroadcastChannel('concert-session');
@@ -78,18 +92,21 @@ export default function SessionApp() {
     clearAllPendingKeys();
     activeUser.current = next.user.id;
     setSession(next);
-    window.history.replaceState(null, '', '/');
-    setPage('/');
+    const target = returnState.current?.returnTo || '/';
+    window.history.replaceState(null, '', target);
+    setRoute(target);
     channel.current?.postMessage('changed');
   }
 
   async function logout() {
     await authRequest('logout', session.csrfToken);
     window.history.replaceState(null, '', '/');
-    setPage('/');
+    setRoute('/');
     channel.current?.postMessage('changed');
     await refresh(true);
   }
+
+  const pathname = route.split('?')[0];
 
   if (!session) {
     return (
@@ -99,11 +116,28 @@ export default function SessionApp() {
       </main>
     );
   }
-  if (!session.user && (page === '/login' || page === '/signup')) {
-    return <AuthPage mode={page.slice(1)} csrfToken={session.csrfToken}
-      navigate={navigate} onLogin={loggedIn} />;
+
+  if (!session.user && (pathname === '/login' || pathname === '/signup')) {
+    return (
+      <AuthPage
+        mode={pathname.slice(1)}
+        csrfToken={session.csrfToken}
+        returnTo={returnState.current.returnTo}
+        navigate={navigate}
+        onLogin={loggedIn}
+      />
+    );
   }
+
   // Remount the whole private tree when the session changes, including in another tab.
-  return <BookingApp key={session.csrfToken} session={session} page={page}
-    navigate={navigate} initialSeatIds={selection.current} onLogout={logout} />;
+  return (
+    <BookingApp
+      key={session.csrfToken}
+      session={session}
+      route={route}
+      navigate={navigate}
+      initialSelection={returnState.current}
+      onLogout={logout}
+    />
+  );
 }
