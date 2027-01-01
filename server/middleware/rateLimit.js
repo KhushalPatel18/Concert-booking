@@ -1,51 +1,99 @@
+const { isIP } = require('node:net');
+const { createHash, randomInt } = require('node:crypto');
 const config = require('../config');
+const { pool } = require('../db');
 const { formatError } = require('../errors');
+const asyncRoute = require('./asyncRoute');
 
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const buckets = new Map();
-
-const cleanupTimer = setInterval(() => {
-  const now = Date.now();
-  for (const [key, entry] of buckets.entries()) {
-    if (entry.resetAt <= now) {
-      buckets.delete(key);
-    }
+function clientIp(req) {
+  // Only the hosted Vercel ingress sets this trusted header. A direct server
+  // uses Express's socket address and its explicitly configured proxy chain.
+  if (process.env.VERCEL === '1') {
+    const forwarded = req.get('x-vercel-forwarded-for');
+    if (isIP(forwarded)) return forwarded;
   }
-}, 30_000);
-cleanupTimer.unref();
+  return req.ip || 'unknown';
+}
 
-function consume(res, key, limit, windowMs) {
-  const now = Date.now();
-  let bucket = buckets.get(key);
-  if (!bucket || bucket.resetAt <= now) {
-    bucket = { count: 0, resetAt: now + windowMs };
-    buckets.set(key, bucket);
+// Coalesce requests for the same bucket arriving in one event-loop turn.
+// PostgreSQL assigns the entire range atomically. No local quota survives a
+// flush and no caller is admitted until the database returns its position.
+const pending = new Map();
+function increment(key, seconds) {
+  let batch = pending.get(key);
+  if (!batch) {
+    batch = [];
+    pending.set(key, batch);
+    setImmediate(async () => {
+      pending.delete(key);
+      try {
+        const { hits, wait } = await reserve(key, seconds, batch.length);
+        batch.forEach(({ resolve }, i) => resolve({ hits: hits - batch.length + i + 1, wait }));
+      } catch (error) {
+        batch.forEach(({ reject }) => reject(error));
+      }
+    });
   }
-  if (++bucket.count <= limit) return true;
-  const after = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-  res.set('Retry-After', String(after));
-  res.status(429).json(formatError('RATE_LIMITED', `Too many requests. Retry after ${after}s.`));
+  return new Promise((resolve, reject) => batch.push({ resolve, reject }));
+}
+
+async function reserve(key, seconds, count) {
+  const bucket = createHash('sha256').update(key).digest();
+  // The conflicting row is locked before its counter is evaluated. Expired
+  // windows reset on access even if the application has been idle for days.
+  const { rows: [result] } = await pool.query(`
+    INSERT INTO rate_limits AS r (bucket, hits, reset_at)
+    VALUES ($1, $3, statement_timestamp() + $2 * interval '1 second')
+    ON CONFLICT (bucket) DO UPDATE SET
+      hits = CASE WHEN r.reset_at <= statement_timestamp() THEN EXCLUDED.hits ELSE r.hits + EXCLUDED.hits END,
+      reset_at = CASE WHEN r.reset_at <= statement_timestamp() THEN EXCLUDED.reset_at ELSE r.reset_at END
+    RETURNING hits, GREATEST(1, ceil(extract(epoch FROM reset_at - statement_timestamp())))::int AS wait
+  `, [bucket, seconds, count]);
+  return result;
+}
+
+async function consume(res, key, limit, seconds) {
+  const result = await increment(key, seconds);
+  if (result.hits <= limit) return true;
+  res.set('Retry-After', String(result.wait));
+  res.status(429).json(formatError('RATE_LIMITED', `Too many requests. Retry after ${result.wait}s.`));
   return false;
 }
 
-// Apply the IP cap before resolving sessions, and an independent account cap afterwards.
-function limitRequests(scope, identity) {
-  return (req, res, next) => {
-    const id = identity(req);
-    if (req.path === '/health' || !id) return next();
-    const write = MUTATING_METHODS.has(req.method);
-    const key = `${scope}:${write ? 'w' : 'r'}:${id}`;
-    const limit = write ? config.RATE_LIMIT_WRITE_MAX : config.RATE_LIMIT_READ_MAX;
-    if (consume(res, key, limit, Math.max(1, config.RATE_LIMIT_WINDOW_SECONDS) * 1000)) next();
-  };
+// Amortize bounded housekeeping over requests. No timers or fire-and-forget
+// work. Expiry checks never depend on whether a cleanup batch was run.
+async function pruneExpired() {
+  await pool.query(`
+    WITH old_buckets AS (
+      DELETE FROM rate_limits WHERE bucket IN (
+        SELECT bucket FROM rate_limits WHERE reset_at <= statement_timestamp()
+        ORDER BY reset_at LIMIT 128 FOR UPDATE SKIP LOCKED
+      )
+    )
+    DELETE FROM sessions WHERE token_hash IN (
+      SELECT token_hash FROM sessions WHERE expires_at <= statement_timestamp()
+      ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED
+    )
+  `);
 }
 
-function limitAuth(req, res, next) {
-  if (consume(res, 'auth:' + req.ip, config.AUTH_RATE_LIMIT_MAX, 60000)) next();
+function limitRequests(scope, identity) {
+  return asyncRoute(async (req, res, next) => {
+    const id = identity(req);
+    if (!id) return next();
+    const write = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
+    const limit = write ? config.RATE_LIMIT_WRITE_MAX : config.RATE_LIMIT_READ_MAX;
+    const key = `${scope}:${write ? 'w' : 'r'}:${id}`;
+    if (!await consume(res, key, limit, Math.max(1, config.RATE_LIMIT_WINDOW_SECONDS))) return;
+    if (scope === 'ip' && randomInt(32) === 0) await pruneExpired();
+    next();
+  });
 }
 
 module.exports = {
-  limitIp: limitRequests('ip', (req) => req.ip || 'unknown'),
+  limitIp: limitRequests('ip', clientIp),
   limitUser: limitRequests('account', (req) => req.userId),
-  limitAuth,
+  limitAuth: asyncRoute(async (req, res, next) => {
+    if (await consume(res, 'auth:' + clientIp(req), config.AUTH_RATE_LIMIT_MAX, 60)) next();
+  }),
 };

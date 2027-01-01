@@ -1,157 +1,108 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchSeats } from '../api.js';
 
-const FALLBACK_POLL_INTERVAL_MS = 10_000;
-
-/**
- * Keeps show-specific seat availability fresh via show-scoped SSE
- * (/api/shows/:showId/events) with a 10s visible fallback poll.
- */
 export function useSeats(showId) {
   const [show, setShow] = useState(null);
   const [seats, setSeats] = useState([]);
   const [clockOffset, setClockOffset] = useState(0);
-  const [sseConnected, setSseConnected] = useState(false);
-  const [lastPollOk, setLastPollOk] = useState(true);
+  const [connected, setConnected] = useState(false);
   const [isLoading, setIsLoading] = useState(Boolean(showId));
   const [error, setError] = useState(null);
-
-  const requestSeqRef = useRef(0);
-  const inFlightRef = useRef(false);
-  const abortRef = useRef(null);
-
-  const pollOnce = useCallback(async ({ force = false } = {}) => {
-    if (!showId) return;
-    if (inFlightRef.current) {
-      if (!force) return;
-      abortRef.current?.abort();
-    }
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    inFlightRef.current = true;
-    const seq = ++requestSeqRef.current;
-
-    try {
-      const data = await fetchSeats(showId, controller.signal);
-      if (seq !== requestSeqRef.current) return;
-
-      if (typeof data.serverTime === 'number') {
-        setClockOffset(data.serverTime - Date.now());
-      }
-      setShow(data.show || null);
-      setSeats(Array.isArray(data.seats) ? data.seats : []);
-      setLastPollOk(true);
-      setError(null);
-      setIsLoading(false);
-    } catch (err) {
-      if (err.name === 'AbortError') return;
-      if (seq === requestSeqRef.current) {
-        setLastPollOk(false);
-        setError(err?.message || 'Failed to load seat map.');
-        setIsLoading(false);
-      }
-    } finally {
-      if (seq === requestSeqRef.current) {
-        inFlightRef.current = false;
-      }
-    }
-  }, [showId]);
+  const refresh = useRef();
+  const refetchNow = useCallback(() => refresh.current?.(), []);
 
   useEffect(() => {
-    if (!showId) {
-      setShow(null);
-      setSeats([]);
-      setIsLoading(false);
-      setError(null);
-      setSseConnected(false);
-      return undefined;
-    }
-
     setShow(null);
     setSeats([]);
-    setIsLoading(true);
+    setConnected(false);
     setError(null);
-    setSseConnected(false);
-    pollOnce({ force: true });
+    setIsLoading(Boolean(showId));
+    if (!showId) return;
 
-    let timerId = null;
-    let eventSource = null;
+    let active = true;
+    let stream;
+    let timer;
+    let controller;
+    let pending;
+    let queued = false;
+    let etag;
+    let polling = true;
+    const visible = () => active && document.visibilityState === 'visible';
 
-    function connectSse() {
-      if (eventSource !== null || typeof EventSource === 'undefined') return;
-      eventSource = new EventSource(`/api/shows/${encodeURIComponent(showId)}/events`);
-      eventSource.onopen = () => setSseConnected(true);
-      eventSource.onmessage = (evt) => {
-        setSseConnected(true);
+    function connect() {
+      if (stream || polling || !visible()) return;
+      stream = new EventSource(`/api/shows/${encodeURIComponent(showId)}/events`);
+      stream.onopen = () => setConnected(true);
+      stream.onerror = () => setConnected(false);
+      stream.onmessage = () => request();
+    }
+
+    // Coalesce notifications while a fetch is pending. A post-mutation
+    // refresh must run after any earlier snapshot, even on a slow network.
+    async function load() {
+      do {
+        queued = false;
+        controller = new AbortController();
         try {
-          const msg = JSON.parse(evt.data);
-          if (msg && msg.type === 'seats-changed' && (!msg.showId || msg.showId === showId)) {
-            pollOnce({ force: true });
+          const data = await fetchSeats(showId, controller.signal, etag);
+          if (!visible() || controller.signal.aborted) continue;
+          if (data) {
+            etag = data.etag;
+            polling = data.polling || typeof EventSource === 'undefined';
+            setClockOffset(data.serverTime - Date.now());
+            setShow(data.show);
+            setSeats(data.seats);
           }
-        } catch {
-          // Ignore malformed event payloads.
+          connect();
+          setConnected(polling || stream?.readyState === 1);
+          setError(null);
+          setIsLoading(false);
+        } catch (err) {
+          if (controller.signal.aborted || !visible()) continue;
+          setConnected(false);
+          setError(err.message || 'Failed to load seat map.');
+          setIsLoading(false);
         }
-      };
-      eventSource.onerror = () => setSseConnected(false);
+      } while (queued && visible());
     }
 
-    function disconnectSse() {
-      if (eventSource !== null) {
-        eventSource.close();
-        eventSource = null;
+    function request() {
+      if (!visible()) return;
+      clearTimeout(timer);
+      if (pending) {
+        queued = true;
+        return pending;
       }
+      pending = load().finally(() => {
+        pending = null;
+        if (visible()) timer = setTimeout(request, polling ? 4000 : 10000);
+      });
+      return pending;
     }
 
-    function startFallbackPolling() {
-      if (timerId !== null) return;
-      timerId = setInterval(() => {
-        if (document.visibilityState === 'visible') pollOnce();
-      }, FALLBACK_POLL_INTERVAL_MS);
+    function pause() {
+      clearTimeout(timer);
+      controller?.abort();
+      stream?.close();
+      stream = null;
+    }
+    function visibility() {
+      if (visible()) request();
+      else pause();
     }
 
-    function stopFallbackPolling() {
-      if (timerId !== null) {
-        clearInterval(timerId);
-        timerId = null;
-      }
-    }
-
-    function handleVisibilityChange() {
-      if (document.visibilityState === 'visible') {
-        pollOnce({ force: true });
-        connectSse();
-        startFallbackPolling();
-      } else {
-        disconnectSse();
-        stopFallbackPolling();
-      }
-    }
-
-    if (document.visibilityState === 'visible') {
-      connectSse();
-      startFallbackPolling();
-    }
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
+    refresh.current = request;
+    request();
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('focus', request);
     return () => {
-      disconnectSse();
-      stopFallbackPolling();
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      abortRef.current?.abort();
-      inFlightRef.current = false;
+      active = false;
+      refresh.current = null;
+      pause();
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('focus', request);
     };
-  }, [showId, pollOnce]);
+  }, [showId]);
 
-  const refetchNow = useCallback(() => pollOnce({ force: true }), [pollOnce]);
-
-  return {
-    show,
-    seats,
-    clockOffset,
-    isLive: sseConnected && lastPollOk,
-    isLoading,
-    error,
-    refetchNow,
-  };
+  return { show, seats, clockOffset, isLive: connected, isLoading, error, refetchNow };
 }

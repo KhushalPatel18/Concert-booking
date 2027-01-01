@@ -14,10 +14,13 @@ function intEnv(name, defaultValue) {
 // A shell override must never pair a local app URL with a file's production migration URL.
 const shellDatabaseUrl = process.env.DATABASE_URL;
 const shellDirectUrl = process.env.DATABASE_URL_UNPOOLED;
-const envPath = ['.env', '.env.local']
-  .map((file) => path.resolve(__dirname, '..', file))
-  .find((file) => fs.existsSync(file));
-if (envPath) process.loadEnvFile(envPath);
+const SERVERLESS = process.env.VERCEL === '1' || process.env.ENCORE_SERVERLESS === '1';
+if (!SERVERLESS || process.env.NODE_ENV === 'test') {
+  const envPath = ['.env', '.env.local']
+    .map((file) => path.resolve(__dirname, '..', file))
+    .find((file) => fs.existsSync(file));
+  if (envPath) process.loadEnvFile(envPath);
+}
 
 const migrationUrl = shellDatabaseUrl
   ? shellDirectUrl || shellDatabaseUrl
@@ -57,7 +60,9 @@ function databaseConfig(connectionString) {
 
 module.exports = {
   PORT: intEnv('PORT', 3000),
-  PRODUCTION: process.env.NODE_ENV === 'production',
+  SERVERLESS,
+  PRODUCTION: process.env.NODE_ENV === 'production' || (SERVERLESS && process.env.NODE_ENV !== 'test'),
+  POOL_MAX: Math.min(10, Math.max(1, intEnv('PG_POOL_MAX', SERVERLESS ? 4 : 10))),
   TRUST_PROXY_HOPS: Math.max(0, intEnv('TRUST_PROXY_HOPS', 0)),
   SESSION_TTL_SECONDS: Math.max(1, intEnv('SESSION_TTL_SECONDS', 604800)),
   AUTH_RATE_LIMIT_MAX: Math.max(1, intEnv('AUTH_RATE_LIMIT_MAX', 12)),

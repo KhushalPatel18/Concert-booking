@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm ci --include=dev --include=optional",
+  "buildCommand": "npm run build",
+  "outputDirectory": "client/dist",
+  "functions": {
+    "api/handler.js": {
+      "includeFiles": "node_modules/@node-rs/argon2-linux-*/**"
+    }
+  },
+  "rewrites": [
+    { "source": "/api", "destination": "/api/handler" },
+    { "source": "/api/(.*)", "destination": "/api/handler" },
+    { "source": "/((?!api(?:/|$)|assets/|posters/).*)", "destination": "/index.html" }
+  ]
+}

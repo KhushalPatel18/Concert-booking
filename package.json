@@ -14,15 +14,17 @@
     "dev": "concurrently -n server,client -c blue,green \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "npm --workspace=server run dev",
     "dev:client": "npm --workspace=client run dev",
+    "prebuild": "node server/check-argon2.js",
     "build": "npm --workspace=client run build",
     "start": "node server/index.js",
-    "test": "npm run test:concurrency && npm run test:production && npm run build && npm run test:browser",
+    "test": "npm run test:concurrency && npm run test:production && npm run test:serverless && npm run build && npm run test:browser",
     "test:concurrency": "node scripts/concurrency-test.js",
     "db:migrate": "node server/migrate.js",
     "db:seed": "node server/seed.js",
     "admin:promote": "node scripts/promote-admin.js",
-    "test:browser": "node scripts/browser-test.js",
-    "test:production": "node scripts/production-test.js"
+    "test:browser": "node scripts/browser-test.js && node scripts/browser-test.js --polling",
+    "test:production": "node scripts/production-test.js",
+    "test:serverless": "node scripts/serverless-test.js"
   },
   "devDependencies": {
     "concurrently": "^8.2.2",
@@ -30,6 +32,7 @@
   },
   "dependencies": {
     "@neon/config": "^1.20.2",
-    "@neon/env": "^2.2.3"
+    "@neon/env": "^2.2.3",
+    "@vercel/functions": "^4.0.10"
   }
 }

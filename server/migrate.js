@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { migrationUrl } = require('./config');
+const { migrationUrl, databaseConfig } = require('./config');
 const { createPool, pool, transaction } = require('./db');
 
 async function migrate(connectionPool = pool) {
@@ -28,11 +28,19 @@ async function migrate(connectionPool = pool) {
 
 if (require.main === module) {
   // Only the CLI uses the direct URL. Programmatic tests use their isolated pool.
+  const app = databaseConfig(process.env.DATABASE_URL);
+  const target = databaseConfig(migrationUrl);
+  if (app.host.endsWith('.neon.tech') && (
+    !app.host.includes('-pooler.') || target.host !== app.host.replace('-pooler.', '.') ||
+    target.database !== app.database
+  )) {
+    throw new Error('Set the pooled DATABASE_URL and matching direct DATABASE_URL_UNPOOLED for the same Neon branch and database.');
+  }
   const direct = createPool(migrationUrl);
   migrate(direct)
     .then((files) => console.log('Migrations applied:', files.length ? files.join(', ') : 'none'))
     .catch((err) => {
-      console.error('Migration failed:', err.message);
+      console.error('Migration failed:', err.code || err.name);
       process.exitCode = 1;
     })
     .finally(() => direct.end());

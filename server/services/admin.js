@@ -836,7 +836,7 @@ async function updateShowSeats(showId, body) {
     }
 
     const { rows: seats } = await client.query(`
-      SELECT id, status FROM seats
+      SELECT id, status, hold_expires_at FROM seats
       WHERE show_id = $1 AND id = ANY($2::text[])
       ORDER BY row_label, number FOR UPDATE
     `, [showId, seatIds]);
@@ -846,7 +846,9 @@ async function updateShowSeats(showId, body) {
       throw new AppError(404, 'NOT_FOUND', `Unknown seat(s): ${missing.join(', ')}`);
     }
 
-    const unsafe = seats.filter((s) => s.status === 'SOLD' || s.status === 'HELD').map((s) => s.id);
+    const now = await nowMs(client);
+    const unsafe = seats.filter((s) => s.status === 'SOLD' ||
+      (s.status === 'HELD' && s.hold_expires_at > now)).map((s) => s.id);
     if (unsafe.length > 0) {
       throw new AppError(
         409,
@@ -854,6 +856,18 @@ async function updateShowSeats(showId, body) {
         `Cannot modify held or sold seat(s): ${unsafe.join(', ')}`,
         { unsafeSeatIds: unsafe }
       );
+    }
+
+    // Only detach the expired seats already locked in venue order. A late
+    // cancellation of their former hold cannot change the new assignment.
+    if (seats.some((seat) => seat.status === 'HELD')) {
+      await client.query(`
+        UPDATE seats s SET status = 'AVAILABLE', hold_id = NULL, hold_expires_at = NULL,
+                           price = pt.price_paise
+        FROM pricing_tiers pt
+        WHERE s.show_id = $1 AND s.id = ANY($2::text[]) AND s.status = 'HELD'
+          AND pt.show_id = s.show_id AND pt.id = s.tier_id
+      `, [showId, seatIds]);
     }
 
     if (action === 'BLOCK') {
@@ -916,6 +930,7 @@ async function getShowInventory(showId) {
 
   const counts = { total: seats.length, available: 0, held: 0, sold: 0, blocked: 0 };
   for (const s of seats) {
+    if (s.status === 'HELD' && !s.liveHold) s.status = 'AVAILABLE';
     if (s.status === 'SOLD') counts.sold += 1;
     else if (s.status === 'BLOCKED') counts.blocked += 1;
     else if (s.status === 'HELD' && s.liveHold) counts.held += 1;
@@ -951,9 +966,12 @@ async function listAdminBookings({ q, showId, eventId, status = 'PAID', page = 1
   const conditions = [];
   const params = [];
 
+  const effectiveStatus = `CASE WHEN h.status = 'ACTIVE'
+    AND h.expires_at <= floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint
+    THEN 'EXPIRED' ELSE h.status END`;
   if (normalizedStatus !== 'ALL') {
     params.push(normalizedStatus);
-    conditions.push(`h.status = $${params.length}`);
+    conditions.push(`${effectiveStatus} = $${params.length}`);
   }
   if (showId && ID_PATTERN.test(showId)) {
     params.push(showId);
@@ -996,7 +1014,7 @@ async function listAdminBookings({ q, showId, eventId, status = 'PAID', page = 1
     SELECT
       h.id AS "holdId",
       h.show_id AS "showId",
-      h.status,
+      ${effectiveStatus} AS status,
       h.total AS "totalPaise",
       h.booking_reference AS "bookingReference",
       h.payment_reference AS "paymentReference",

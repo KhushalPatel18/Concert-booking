@@ -15,7 +15,7 @@ router.get('/:showId', asyncRoute(async (req, res) => {
 }));
 
 router.get('/:showId/seats', asyncRoute(async (req, res) => {
-  const { serverTime, showId, show, seats, etag } = await listSeatsWithETag(req.userId, req.params.showId);
+  const { serverTime, showId, show, seats, etag } = await listSeatsWithETag(req.userId, req.params.showId, req.get('If-None-Match'));
   res.set('ETag', etag);
   res.vary('Cookie');
   res.set('Cache-Control', 'private, no-store');

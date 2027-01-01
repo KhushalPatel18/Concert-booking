@@ -1,3 +1,4 @@
+const { SERVERLESS } = require('../config');
 const HEARTBEAT_MS = 25_000;
 
 let globalVersion = 1;
@@ -85,6 +86,7 @@ function getClientCountsByShow() {
  * every tracked show version is bumped and all listeners are notified.
  */
 function bumpVersion(showId = null) {
+  if (SERVERLESS) return;
   globalVersion += 1;
   if (showId) {
     const nextShowVersion = (showVersions.get(showId) ?? 1) + 1;
@@ -114,6 +116,8 @@ function bumpVersion(showId = null) {
 }
 
 function subscribe(req, res, showId = null) {
+  // A 204 also stops legacy EventSource clients from reconnecting forever.
+  if (SERVERLESS) return res.status(204).end();
   res.set({
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',

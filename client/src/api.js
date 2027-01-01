@@ -79,17 +79,21 @@ export async function fetchConcert(idOrSlug, signal) {
   return parseJsonOrThrow(res, 'Failed to load concert details');
 }
 
-export async function fetchShow(showId, signal) {
-  const res = await fetch(`/api/shows/${encodeURIComponent(showId)}`, { signal });
-  return parseJsonOrThrow(res, 'Failed to load show details');
-}
-
-export async function fetchSeats(showId, signal) {
+export async function fetchSeats(showId, signal, etag) {
   const path = showId
     ? `/api/shows/${encodeURIComponent(showId)}/seats`
     : '/api/seats';
-  const res = await fetch(path, { signal });
-  return parseJsonOrThrow(res, 'Failed to load seats');
+  const res = await fetch(path, {
+    signal,
+    headers: etag ? { 'If-None-Match': etag } : {},
+  });
+  if (res.status === 304) return null;
+  const data = await parseJsonOrThrow(res, 'Failed to load seats');
+  return {
+    ...data,
+    etag: res.headers.get('ETag'),
+    polling: res.headers.get('X-Seat-Updates') === 'poll',
+  };
 }
 
 export async function suggestBestSeats(showId, count) {

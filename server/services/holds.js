@@ -90,19 +90,22 @@ async function createHoldInTx(client, userId, seatIds, showId = DEFAULT_SHOW_ID)
   ]);
   await client.query('SELECT id FROM users WHERE id = $1 FOR KEY SHARE', [userId]);
 
+  // Concert edits lock every affected show. Read the joined event in a
+  // fresh statement after waiting so a draft transition cannot slip through.
+  await client.query('SELECT id FROM shows WHERE id = $1 FOR SHARE', [targetShowId]);
   const { rows: [show] } = await client.query(`
     SELECT sh.id, sh.status AS show_status, sh.booking_opens_at, sh.booking_closes_at,
-           e.status AS event_status
+           e.status AS event_status,
+           floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS server_time
     FROM shows sh
     JOIN events e ON e.id = sh.event_id
     WHERE sh.id = $1
-    FOR SHARE OF sh
   `, [targetShowId]);
   if (!show || show.event_status === 'DRAFT' || show.event_status === 'ARCHIVED' || show.show_status === 'ARCHIVED') {
     return errorResult(404, 'NOT_FOUND', `Show ${targetShowId} not found`);
   }
 
-  const preNow = await nowMs(client);
+  const preNow = show.server_time;
   const opensMs = new Date(show.booking_opens_at).getTime();
   const closesMs = new Date(show.booking_closes_at).getTime();
   if (show.event_status === 'CANCELLED' || show.show_status === 'CANCELLED') {
@@ -122,7 +125,7 @@ async function createHoldInTx(client, userId, seatIds, showId = DEFAULT_SHOW_ID)
   }
 
   const { rows: seats } = await client.query(`
-    SELECT s.id, pt.price_paise AS price, s.status, s.hold_expires_at
+    SELECT s.id, pt.price_paise AS price, s.status, s.hold_id, s.hold_expires_at
     FROM seats s
     JOIN pricing_tiers pt ON pt.id = s.tier_id AND pt.show_id = s.show_id
     WHERE s.show_id = $1 AND s.id = ANY($2::text[])
@@ -187,6 +190,23 @@ async function createHoldInTx(client, userId, seatIds, showId = DEFAULT_SHOW_ID)
       AND pt.id = s.tier_id
       AND pt.show_id = s.show_id
   `, [holdId, expiresAt, targetShowId, seatIds]);
+
+  // Retire fully displaced holds without waiting on checkout's hold lock.
+  // Partially displaced holds remain logically expired by their deadline.
+  const displaced = seats.filter((s) => s.status === 'HELD').map((s) => s.hold_id);
+  if (config.SERVERLESS && displaced.length) {
+    await client.query(`
+      UPDATE holds SET status = 'EXPIRED' WHERE id IN (
+        SELECT h.id FROM holds h
+        WHERE h.show_id = $1 AND h.id = ANY($2::text[])
+          AND h.status = 'ACTIVE' AND h.expires_at <= $3
+          AND NOT EXISTS (
+            SELECT 1 FROM seats s WHERE s.show_id = h.show_id AND s.hold_id = h.id
+          )
+        ORDER BY h.id FOR UPDATE OF h SKIP LOCKED
+      )
+    `, [targetShowId, displaced, now]);
+  }
 
   return {
     status: 201,
@@ -330,7 +350,12 @@ async function releaseHoldInTx(client, userId, holdId) {
   if (error) return error;
   const changed = hold.status === 'ACTIVE';
   if (changed) {
-    await client.query("UPDATE holds SET status = 'RELEASED' WHERE id = $1", [holdId]);
+    await client.query(`
+      UPDATE holds SET status = CASE
+        WHEN expires_at <= floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+          THEN 'EXPIRED' ELSE 'RELEASED' END
+      WHERE id = $1
+    `, [holdId]);
     await freeHeldSeats(client, [holdId]);
   }
   return { status: 200, changed, showId: hold.show_id, body: { holdId, showId: hold.show_id, status: 'CANCELLED' } };

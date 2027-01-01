@@ -1,5 +1,5 @@
 const { Pool, types } = require('pg');
-const { databaseConfig } = require('./config');
+const { databaseConfig, POOL_MAX } = require('./config');
 
 // pg returns int8 (timestamps in ms, COUNT and SUM) as strings by default.
 // Keep the API numeric, and fail instead of silently rounding unsafe values.
@@ -17,6 +17,9 @@ function createPool(url) {
   }
   const pool = new Pool({
     ...options,
+    max: POOL_MAX,
+    min: 0,
+    idleTimeoutMillis: 5000,
     types: {
       getTypeParser(oid, format) {
         if (oid === types.builtins.INT8 && format !== 'binary') return safeInteger;
@@ -24,7 +27,7 @@ function createPool(url) {
       },
     },
   });
-  pool.on('error', (err) => console.error('Idle PostgreSQL connection error:', err.message));
+  pool.on('error', (err) => console.error('Idle PostgreSQL connection error:', err.code || err.name));
   return pool;
 }
 

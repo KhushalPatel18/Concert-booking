@@ -5,7 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
+const polling = process.argv.includes('--polling');
 process.env.NODE_ENV = 'test';
+if (polling) {
+  process.env.ENCORE_SERVERLESS = '1';
+  process.env.DEBUG = '';
+}
 process.env.ENABLE_TEST_RESET = 'false';
 process.env.SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 const { createTestDatabase } = require('./test-database');
@@ -29,12 +34,24 @@ async function main() {
   const db = await createTestDatabase();
   // Import promote-admin only after createTestDatabase configures the isolated test schema URL.
   const { promote } = require('./promote-admin');
-  const app = require('../server/index');
+  // Model the static host separately from the API function.
+  const express = require('express');
+  const app = polling ? express() : require('../server/index');
+  if (polling) {
+    const dist = path.resolve(__dirname, '../client/dist');
+    app.use(require('../api/handler'));
+    app.use(express.static(dist));
+    app.get('*', (req, res) => res.sendFile(path.join(dist, 'index.html')));
+  }
   const server = app.listen(0, '127.0.0.1');
   let browser;
   try {
     await once(server, 'listening');
     const base = 'http://127.0.0.1:' + server.address().port;
+    const missing = await fetch(base + '/api/unknown');
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).error.code, 'NOT_FOUND');
+    console.log('Testing ' + (polling ? 'function polling' : 'persistent SSE'));
     const reset = await fetch(base + '/api/reset', { method: 'POST' });
     assert.equal(reset.status, 404);
     browser = await launchBrowser();
@@ -45,6 +62,11 @@ async function main() {
       const context = await browser.newContext({ viewport: { width, height: 900 } });
       const page = await context.newPage();
       page.setDefaultTimeout(15000);
+      if (polling) {
+        page.on('request', (req) => {
+          if (req.resourceType() === 'eventsource') errors.push('Unexpected EventSource');
+        });
+      }
       page.on('pageerror', (err) => errors.push(err.message));
       await page.goto(base);
       await page.getByText('Aurora Pulse: Live in Concert').first().waitFor();
@@ -108,6 +130,33 @@ async function main() {
     await first.page.locator('.seat--held-other').waitFor();
     await second.page.locator('.seat--held-other').waitFor();
 
+    if (polling) {
+      const update = await first.page.waitForResponse((r) =>
+        r.url().endsWith('/seats') && r.status() === 304, { timeout: 10000 });
+      assert.equal(update.headers()['x-seat-updates'], 'poll');
+      // Simulate visibility events deterministically in headless Chromium.
+      let hiddenPolls = 0;
+      const count = (request) => {
+        if (request.url().endsWith('/seats')) hiddenPolls++;
+      };
+      await first.page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      first.page.on('request', count);
+      await first.page.waitForTimeout(4500);
+      first.page.off('request', count);
+      assert.equal(hiddenPolls, 0);
+      const resumed = first.page.waitForResponse((r) => r.url().endsWith('/seats'), { timeout: 3000 });
+      await first.page.evaluate(() => {
+        delete document.visibilityState;
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('focus'));
+      });
+      await resumed;
+      console.log('PASS conditional polling without EventSource, pause when hidden and immediate resume');
+    }
+
     // Simulate payment failure then retry on Alex's session.
     await first.page.getByLabel('Simulate payment failure').check();
     await button(first.page.locator('.booking-sidebar'), 'Pay now (simulated)').click();
@@ -118,7 +167,7 @@ async function main() {
 
     await button(second.page.locator('.booking-sidebar'), 'Pay now (simulated)').click();
     await second.page.getByRole('heading', { name: 'Booking confirmed' }).waitFor();
-    console.log('PASS simultaneous holds, SSE, reload, simulated payment failure + retry');
+    console.log('PASS simultaneous holds, live availability, reload, simulated payment failure + retry');
 
     async function verifyTickets(page, name, seat) {
       await button(page.locator('header'), name).click();
@@ -127,7 +176,15 @@ async function main() {
       assert.ok((await page.locator('.digital-ticket__seat').first().innerText()).includes(`Seat ${seat}`));
       await page.reload();
       await page.locator('.digital-ticket__seat').waitFor();
-      assert.ok((await page.locator('.digital-ticket__code').first().innerText()).startsWith('TKT-'));
+      const code = await page.locator('.digital-ticket__code').first().innerText();
+      assert.ok(code.startsWith('TKT-'));
+      const downloadReady = page.waitForEvent('download');
+      await button(page, 'Download ticket').click();
+      const download = await downloadReady;
+      assert.match(download.suggestedFilename(), /^encore-ticket-.*\.html$/);
+      const html = await fs.promises.readFile(await download.path(), 'utf8');
+      assert.ok(html.includes(code) && html.includes(seat));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await button(page.locator('header'), name).waitFor();
     }
     await verifyTickets(first.page, 'Alex Chen', 'A1');
@@ -149,7 +206,7 @@ async function main() {
     }
     await button(second.page.locator('header'), 'Maya Patel').waitFor();
     assert.equal(await second.page.locator('.ticket-booking-card').count(), 1);
-    console.log('PASS private My Tickets, refresh, RBAC denial, cross-tab logout');
+    console.log('PASS private My Tickets, ticket downloads, refresh, RBAC denial, cross-tab logout');
 
     // Admin dashboard flow in browser.
     const { rows: [userRow] } = await db.pool.query('SELECT id FROM users WHERE email = $1', [first.email.toLowerCase()]);
@@ -161,6 +218,7 @@ async function main() {
     await button(first.page.locator('header'), 'Alex Chen').waitFor();
     await button(first.page.locator('header'), 'Admin').click();
     await first.page.getByRole('heading', { name: 'Admin Dashboard' }).waitFor();
+    await first.page.reload();
     await first.page.getByText('Simulated revenue').first().waitFor();
 
     await first.page.getByRole('tab', { name: 'Bookings' }).click();

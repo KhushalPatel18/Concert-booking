@@ -9,7 +9,7 @@ router.get('/', asyncRoute(async (req, res) => {
   const requestedShowId = typeof req.query.showId === 'string' && req.query.showId.trim()
     ? req.query.showId.trim()
     : DEFAULT_SHOW_ID;
-  const { serverTime, showId, show, seats, etag } = await listSeatsWithETag(req.userId, requestedShowId);
+  const { serverTime, showId, show, seats, etag } = await listSeatsWithETag(req.userId, requestedShowId, req.get('If-None-Match'));
   res.set('ETag', etag);
   res.vary('Cookie');
   res.set('Cache-Control', 'private, no-store');

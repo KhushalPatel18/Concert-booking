@@ -33,7 +33,8 @@ const listSeatsSQL = `
     s.hold_id,
     h.user_id AS hold_user_id,
     h.status AS hold_status,
-    h.expires_at AS hold_expires_at
+    h.expires_at AS hold_expires_at,
+    h.expires_at > floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS unexpired
   FROM seats s
   JOIN pricing_tiers pt ON pt.id = s.tier_id AND pt.show_id = s.show_id
   LEFT JOIN holds h ON h.id = s.hold_id
@@ -49,7 +50,35 @@ const listTiersSQL = `
   ORDER BY sort_order ASC, row_start ASC
 `;
 
-// Per-show seat-map cache keyed by (showId, version, nextTransitionAt).
+// A single PostgreSQL snapshot supplies inventory, pricing and time. On
+// Fluid compute an unchanged poll sends only metadata back from Neon.
+// Hash time-dependent flags, never the ticking clock. Include the viewer
+// because "mine" and the presence of private hold details depend on it.
+const snapshotSQL = `
+  WITH meta AS (${showMetaSQL}),
+  snapshot AS MATERIALIZED (
+    SELECT meta AS info,
+      COALESCE((SELECT json_agg(seat) FROM (${listSeatsSQL}) seat), '[]') AS inventory,
+      COALESCE((SELECT json_agg(tier) FROM (${listTiersSQL}) tier), '[]') AS tiers
+    FROM meta
+  ),
+  tagged AS MATERIALIZED (
+    SELECT *, CASE WHEN $2::boolean THEN
+      '"' || encode(sha256(convert_to(json_build_array(
+        $3::text, to_jsonb(info) - 'server_time',
+        (info).server_time >= floor(extract(epoch FROM (info).booking_opens_at) * 1000),
+        (info).server_time > floor(extract(epoch FROM (info).booking_closes_at) * 1000),
+        tiers, inventory
+      )::text, 'UTF8')), 'hex') || '"'
+    END AS etag
+    FROM snapshot
+  )
+  SELECT (info).*, etag, tiers,
+         CASE WHEN etag = $4 THEN NULL ELSE inventory END AS inventory
+  FROM tagged
+`;
+
+// Persistent server only. Per-show seat-map cache keyed by (showId, version, nextTransitionAt).
 // Invariant: mutating show A invalidates ONLY show A's cache entry; show B keeps serving warm ETag hits.
 const sharedCaches = new Map();
 const loadingByShow = new Map();
@@ -62,17 +91,15 @@ function normalizeShowId(showId) {
   return id;
 }
 
-async function buildSharedCache(showId, version) {
+async function buildSharedCache(showId, version, userId = null, ifNoneMatch = null) {
   const startedAt = performance.now();
-  const { rows: [showMeta] } = await pool.query(showMetaSQL, [showId]);
+  const { rows: [showMeta] } = await pool.query(snapshotSQL, [showId, config.SERVERLESS, userId, ifNoneMatch]);
   if (!showMeta) {
     throw new AppError(404, 'NOT_FOUND', 'Show not found');
   }
 
-  const [{ rows }, { rows: pricingTiers }] = await Promise.all([
-    pool.query(listSeatsSQL, [showId]),
-    pool.query(listTiersSQL, [showId]),
-  ]);
+  if (!showMeta.inventory) return { unchanged: true, etag: showMeta.etag };
+  const { inventory: rows, tiers: pricingTiers } = showMeta;
 
   const now = showMeta.server_time;
   let nextTransitionAt = Infinity;
@@ -91,7 +118,7 @@ async function buildSharedCache(showId, version) {
     } else if (
       row.seat_status === 'HELD' &&
       row.hold_status === 'ACTIVE' &&
-      row.hold_expires_at > now
+      row.unexpired
     ) {
       status = 'HELD';
       if (row.hold_expires_at < nextTransitionAt) {
@@ -122,6 +149,7 @@ async function buildSharedCache(showId, version) {
   return {
     showId,
     version,
+    etag: showMeta.etag,
     // Start expiry budget before query returned so DB/network latency can only shorten reuse.
     validUntil: Number.isFinite(nextTransitionAt) ? startedAt + (nextTransitionAt - now) : Infinity,
     serverTime: now,
@@ -205,15 +233,11 @@ function getUserProjection(cache, userId) {
     return seat;
   });
 
+  if (cache.etag) return { seats, etag: cache.etag };
   const digest = crypto
     .createHash('sha256')
     .update(JSON.stringify({
-      showId: cache.showId,
-      status: cache.show.status,
-      eventStatus: cache.show.eventStatus,
-      bookable: cache.show.bookable,
-      bookingReason: cache.show.bookingReason,
-      pricingTiers: cache.show.pricingTiers,
+      show: cache.show,
       seats,
     }))
     .digest('hex')
@@ -227,9 +251,12 @@ function getUserProjection(cache, userId) {
   return projection;
 }
 
-async function listSeatsWithETag(userId = null, showId = DEFAULT_SHOW_ID) {
+async function listSeatsWithETag(userId = null, showId = DEFAULT_SHOW_ID, ifNoneMatch = null) {
   const id = normalizeShowId(showId);
-  const cache = await getSharedCache(id);
+  const cache = config.SERVERLESS
+    ? await buildSharedCache(id, null, userId, ifNoneMatch)
+    : await getSharedCache(id);
+  if (cache.unchanged) return cache;
   const now = cache.serverTime + Math.floor(performance.now() - cache.loadedAt);
   const { seats, etag } = getUserProjection(cache, userId);
   return {
@@ -348,12 +375,7 @@ async function suggestSeats(rawCount, showId = DEFAULT_SHOW_ID) {
   };
 }
 
-function getCacheSnapshotVersion(showId) {
-  return sharedCaches.get(showId)?.version ?? null;
-}
-
 module.exports = {
   listSeatsWithETag,
   suggestSeats,
-  getCacheSnapshotVersion,
 };

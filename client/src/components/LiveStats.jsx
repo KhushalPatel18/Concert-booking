@@ -20,9 +20,17 @@ export default function LiveStats({ showId, refreshTrigger, admin }) {
 
   useEffect(() => {
     if (!isOpen) return undefined;
-    load();
-    const id = setInterval(load, 5000);
-    return () => clearInterval(id);
+    let active = true;
+    let timer;
+    const tick = async () => {
+      if (document.visibilityState === 'visible') await load();
+      if (active) timer = setTimeout(tick, 5000);
+    };
+    tick();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [isOpen, refreshTrigger, load]);
 
   return (
